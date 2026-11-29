@@ -7,6 +7,9 @@ from graphnet.data.extractors.icecube.utilities.frames import (
     put_frame_key,
 )
 from graphnet.utilities.imports import has_icecube_package
+from graphnet.data.extractors.icecube.utilities.track_topologies import (
+    uses_interaction_vertex,
+)
 
 if has_icecube_package() or TYPE_CHECKING:
     from icecube import icetray  # pyright: reportMissingImports=false
@@ -361,7 +364,9 @@ class I3FastExtractorIceCube86(I3FastExtractor):
         primary = frame["PolyplopiaPrimary"]
         pdg = frame["PolyplopiaPrimary"].pdg_encoding
         mctree = frame["I3MCTree_preMuonProp"]
-        if np.abs(pdg) in [12, 14, 16]:
+        # Starting NuMu (and NuE/NuTau) use the true interaction vertex.
+        # Non-starting NuMu are treated like Corsika.
+        if uses_interaction_vertex(frame):
             current = mctree[1]
             while mctree.number_of_children(current) > 0:
                 current = mctree.first_child(current)

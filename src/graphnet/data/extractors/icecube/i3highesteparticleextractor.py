@@ -64,6 +64,59 @@ class I3HighestEparticleExtractor(I3Extractor):
         super().__init__(extractor_name=extractor_name, **kwargs)
 
     def __call__(self, frame: "icetray.I3Frame") -> Dict[str, Any]:
+        """Extract the highest energy particle in the event.
+
+        If the extraction fails for an event (e.g. corrupt MCTree or
+        MMCTrackList in a specific file), a padded output is returned
+        instead of raising.
+        """
+        try:
+            return self._extract(frame)
+        except Exception as e:
+            try:
+                hdr = frame["I3EventHeader"]
+            except Exception:
+                hdr = "unknown event"
+            self.warning(
+                f"{self._extractor_name} extraction failed for {hdr}: "
+                f"{type(e).__name__}: {e}. Padding output."
+            )
+            return self._padded_output()
+
+    def _padded_output(self) -> Dict[str, Any]:
+        """Output with all keys padded, used when extraction fails."""
+        numeric_keys = [
+            "e_fraction",
+            "distance",
+            "e_on_entrance",
+            "e_on_entrance_adjusted",
+            "zenith",
+            "azimuth",
+            "dir_x",
+            "dir_y",
+            "dir_z",
+            "pos_x",
+            "pos_y",
+            "pos_z",
+            "time",
+            "length",
+            "visible_length",
+            "visible_length_adjusted",
+            "trackness",
+            "containment",
+            "interaction_shape",
+        ]
+        # Same convention as the success path: -1 -> None for numeric
+        # values, particle types are kept as numbers.
+        output: Dict[str, Any] = {
+            f"{key}_{self._extractor_name}": None for key in numeric_keys
+        }
+        for key in ["particle_type", "parent_type", "primary_type"]:
+            output[f"{key}_{self._extractor_name}"] = 0
+        output[f"primary_is_nu_{self._extractor_name}"] = False
+        return output
+
+    def _extract(self, frame: "icetray.I3Frame") -> Dict[str, Any]:
         """Extract the highest energy particle in the event."""
         output = {}
         if self.frame_contains_info(frame):
