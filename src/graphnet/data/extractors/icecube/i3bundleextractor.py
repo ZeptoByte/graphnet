@@ -17,10 +17,12 @@ from .utilities.mctree_processing import (
 )
 
 from .utilities.track_topologies import (
+    crosses_detector_before_vertex,
     compute_skimming_event,
     get_topology_metrics,
     compute_dom_positions,
     make_outer_boundary,
+    uses_interaction_vertex,
 )
 
 if has_icecube_package() or TYPE_CHECKING:
@@ -211,9 +213,54 @@ class I3BundleExtractor(I3Extractor):
             frame,
         )
 
-        primary, leading, energy, ca_time = self._get_leading_particle(
+        """Gather Starting Event Information."""
+        topology_info = self._event_topologies(
             frame,
         )
+
+        # Starting and NC events: truth position is the interaction vertex
+        # rather than the closest approach to the detector.
+        if uses_interaction_vertex(frame):
+            vertex = frame["InteractionVertexParticle"].pos
+            topology_info.update(
+                {
+                    "closest_approach_x": vertex.x,
+                    "closest_approach_y": vertex.y,
+                    "closest_approach_z": vertex.z,
+                }
+            )
+
+        primary, leading, energy, ca_time, ca_position = (
+            self._get_leading_particle(
+                frame,
+            )
+        )
+        # MMCTrackList events: closest approach on the track itself (Xc, Yc,
+        # Zc) rather than the extrapolated line.
+        if ca_position is not None:
+            topology_info.update(
+                {
+                    "closest_approach_x": ca_position[0],
+                    "closest_approach_y": ca_position[1],
+                    "closest_approach_z": ca_position[2],
+                }
+            )
+            # If the track before the interaction vertex goes through the
+            # detector volume, use the interaction vertex position and time.
+            if "InteractionVertexParticle" in frame and (
+                crosses_detector_before_vertex(
+                    frame["InteractionVertexParticle"].pos, leading.dir
+                )
+            ):
+                vertex = frame["InteractionVertexParticle"]
+                topology_info.update(
+                    {
+                        "closest_approach_x": vertex.pos.x,
+                        "closest_approach_y": vertex.pos.y,
+                        "closest_approach_z": vertex.pos.z,
+                    }
+                )
+                ca_time = vertex.time
 
         output.update(
             {
@@ -228,11 +275,6 @@ class I3BundleExtractor(I3Extractor):
                 "interaction_type": interaction_type,
             }
         )
-        """Gather Starting Event Information."""
-        topology_info = self._event_topologies(
-            frame,
-        )
-
         output.update(
             topology_info,
         )
@@ -304,20 +346,19 @@ class I3BundleExtractor(I3Extractor):
         frame,
     ):
         primary = frame["PolyplopiaPrimary"]
-        pdg = frame["PolyplopiaPrimary"].pdg_encoding
         mctree = frame["I3MCTree_preMuonProp"]
-        if np.abs(pdg) in [12, 14, 16]:
+        # None if no MMCTrackList track is used (vertex events, no tracks)
+        closest_approach_position = None
+        # Starting and NC NuMu (and NuE/NuTau): true interaction vertex and
+        # time. Non-starting NuMu CC are treated like Corsika.
+        if uses_interaction_vertex(frame):
             current = mctree[1]
             while mctree.number_of_children(current) > 0:
                 current = mctree.first_child(current)
-            if np.abs(pdg) in [12, 14, 16]:
-                current = mctree[1]
-                while mctree.number_of_children(current) > 0:
-                    current = mctree.first_child(current)
 
-                primary.pos.x = current.pos.x
-                primary.pos.y = current.pos.y
-                primary.pos.z = current.pos.z
+            primary.pos.x = current.pos.x
+            primary.pos.y = current.pos.y
+            primary.pos.z = current.pos.z
 
             total_energy = primary.energy
             closest_approach_time = current.time
@@ -344,10 +385,21 @@ class I3BundleExtractor(I3Extractor):
                     if track.Ei > e_initial:
                         e_initial = track.Ei
                         closest_approach_time = track.tc
+                        closest_approach_position = (
+                            track.xc,
+                            track.yc,
+                            track.zc,
+                        )
                         current = track.particle
                     total_energy += track.Ei
 
-        return primary, current, total_energy, closest_approach_time
+        return (
+            primary,
+            current,
+            total_energy,
+            closest_approach_time,
+            closest_approach_position,
+        )
 
     def _get_basic_event_information(
         self,

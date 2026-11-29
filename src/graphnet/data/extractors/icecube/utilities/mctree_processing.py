@@ -21,6 +21,9 @@ from graphnet.data.extractors.icecube.utilities.vector_computations import (
     closest_approach_distance_vector,
 )
 from graphnet.data.extractors.icecube.utilities.frames import put_frame_key
+from graphnet.data.extractors.icecube.utilities.track_topologies import (
+    uses_interaction_vertex,
+)
 
 
 def get_leading_particle_old(
@@ -64,18 +67,16 @@ def get_leading_particle(
     primary = frame["PolyplopiaPrimary"]
     pdg = frame["PolyplopiaPrimary"].pdg_encoding
     mctree = frame["I3MCTree_preMuonProp"]
-    if np.abs(pdg) in [12, 14, 16]:
+    # Starting NuMu (and NuE/NuTau) use the true interaction vertex.
+    # Non-starting NuMu are treated like Corsika.
+    if uses_interaction_vertex(frame):
         current = mctree[1]
         while mctree.number_of_children(current) > 0:
             current = mctree.first_child(current)
-        if np.abs(pdg) in [12, 14, 16]:
-            current = mctree[1]
-            while mctree.number_of_children(current) > 0:
-                current = mctree.first_child(current)
 
-            primary.pos.x = current.pos.x
-            primary.pos.y = current.pos.y
-            primary.pos.z = current.pos.z
+        primary.pos.x = current.pos.x
+        primary.pos.y = current.pos.y
+        primary.pos.z = current.pos.z
     else:
         current = mctree[frame["PolyplopiaPrimary"]]
         highest_energy = -1

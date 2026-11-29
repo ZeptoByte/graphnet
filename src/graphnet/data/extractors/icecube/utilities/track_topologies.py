@@ -14,6 +14,7 @@ import pandas as pd
 import numpy as np
 import shapely.geometry as geom
 from collections import defaultdict
+from functools import lru_cache
 
 from graphnet.data.extractors.icecube.utilities.frames import put_frame_key
 
@@ -474,16 +475,9 @@ def get_topology_metrics(
     del leading_df
 
     # Conventional Satrting
-    int_vert = frame["InteractionVertexParticle"]
-    if (
-        (
-            (int_vert.pos.z <= max(dom_list.z))
-            and (int_vert.pos.z >= min(dom_list.z))
-        )
-    ) and boundary.contains_points([(int_vert.pos.x, int_vert.pos.y)]):
-        starting_detector = True
-    else:
-        starting_detector = False
+    starting_detector = vertex_inside_detector(
+        frame["InteractionVertexParticle"], dom_list, boundary
+    )
 
     return (
         starting_detector,
@@ -492,3 +486,69 @@ def get_topology_metrics(
         leading_high_rate,
         leading_low_rate,
     )
+
+
+def vertex_inside_detector(
+    vertex,
+    dom_list,
+    boundary,
+):
+    """Whether a vertex particle is inside the DOM volume (conventional starting)."""
+    return bool(
+        (min(dom_list.z) <= vertex.pos.z <= max(dom_list.z))
+        and boundary.contains_points([(vertex.pos.x, vertex.pos.y)])
+    )
+
+
+@lru_cache(maxsize=1)
+def _default_detector():
+    dom_list = compute_dom_positions()
+    return dom_list, make_outer_boundary(dom_list)
+
+
+def uses_interaction_vertex(
+    frame,
+):
+    """Whether the leading particle/position should be the true vertex.
+
+    NuE/NuTau: always. NuMu: NC events (no outgoing muon), or if the
+    interaction vertex is inside the detector (starting). Non-starting NuMu
+    CC events are treated like Corsika.
+    """
+    pdg = np.abs(frame["PolyplopiaPrimary"].pdg_encoding)
+    if pdg in [12, 16]:
+        return True
+    if pdg != 14:
+        return False
+
+    if (
+        "I3MCWeightDict" in frame
+        and "InteractionType" in frame["I3MCWeightDict"]
+        and int(frame["I3MCWeightDict"]["InteractionType"]) == 2
+    ):
+        return True
+
+    mctree = frame["I3MCTree_preMuonProp"]
+    current = mctree[1]
+    while mctree.number_of_children(current) > 0:
+        current = mctree.first_child(current)
+
+    dom_list, boundary = _default_detector()
+    return vertex_inside_detector(current, dom_list, boundary)
+
+
+def crosses_detector_before_vertex(
+    vertex_position,
+    direction,
+):
+    """Whether the track extended backwards from the vertex crosses the detector.
+
+    Intersections are measured along `direction` from the interaction vertex,
+    so negative values lie before the vertex. The vertex is taken from
+    `InteractionVertexParticle` rather than the leading particle, whose
+    position other extractors (e.g. HEP) move to the closest approach.
+    """
+    intersections = detector_boundaries.intersection(
+        vertex_position, direction
+    )
+    return bool(not np.isnan(intersections.first) and intersections.first < 0)
