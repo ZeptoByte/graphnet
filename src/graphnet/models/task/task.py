@@ -70,6 +70,7 @@ class Task(Model):
         transform_support: Optional[Tuple] = None,
         loss_weight: Optional[str] = None,
         reference_labels: Optional[Dict[str, str]] = None,
+        masked_target_fill: Optional[float] = None,
     ):
         """Construct `Task`.
 
@@ -102,7 +103,12 @@ class Task(Model):
                 restricted. By default the invertibility of `transform_target`
                 is tested on the range [-1e6, 1e6].
             loss_weight: Name of the attribute in `data` containing per-event
-                loss weights.
+                loss weights. Events with weight 0 do not contribute.
+            masked_target_fill: Only used with `loss_weight`. If given, the
+                targets of zero-weight events are replaced by this value
+                (before `transform_target`) instead of the events being
+                removed from the batch, which avoids GPU->CPU syncs. Must be
+                a value for which the loss is finite.
             reference_labels: Predictions that are relative to a per-event
                 reference, mapped to the attribute in `data` holding it, e.g.
                 `{"time_pred": "reference_time"}` for a time relative to a
@@ -135,6 +141,7 @@ class Task(Model):
         self._prediction_labels = prediction_labels
         self._inference = False
         self._loss_weight = loss_weight
+        self._masked_target_fill = masked_target_fill
         self._reference_columns: List[Tuple[int, str]] = []
         for label, attribute in (reference_labels or {}).items():
             assert label in prediction_labels, (
@@ -445,29 +452,61 @@ class StandardLearnedTask(LearnedTask):
                 columns[column].double() - data[attribute].double()
             ).to(columns[column].dtype)
         target = torch.stack(columns, dim=1)
-        target = self._transform_target(target)
         if self._loss_weight is not None:
             weights = torch.as_tensor(
-                data[self._loss_weight],
-                device=target.device,
-                dtype=target.dtype,
-            )
+                data[self._loss_weight], device=pred.device, dtype=pred.dtype
+            ).reshape(-1)
+            assert len(weights) == len(
+                target
+            ), f"`{self._loss_weight}` must hold one weight per event."
+            if self._masked_target_fill is not None:
+                # Zero-weight events keep their place with a placeholder
+                # target that keeps the loss finite; their weight of 0 then
+                # removes them from the loss and its gradient. Avoids the
+                # GPU->CPU syncs of the boolean indexing below.
+                # One mask value per event, shaped to broadcast over targets
+                # with any number of dimensions (e.g. [N, 1, 3] directions)
+                masked = (weights <= 0).reshape(-1, *[1] * (target.dim() - 1))
+                target = target.masked_fill(masked, self._masked_target_fill)
+            else:
+                # Events with zero weight are left out of the loss entirely,
+                # so targets that are undefined for them (e.g. -1
+                # placeholders) cannot produce NaNs.
+                keep = weights > 0
+                if not torch.any(keep):
+                    return pred.sum() * 0.0 + self._regularisation_loss
+                pred, target, weights = pred[keep], target[keep], weights[keep]
         else:
             weights = None
+        target = self._transform_target(target)
 
         if self._freeze:
             # no need to calculate gradients for the learned mapping
             with torch.no_grad():
                 loss = (
-                    self._loss_function(pred, target, weights=weights)
+                    self._weighted_loss(pred, target, weights)
                     + self._regularisation_loss
                 )
         else:
             loss = (
-                self._loss_function(pred, target, weights=weights)
+                self._weighted_loss(pred, target, weights)
                 + self._regularisation_loss
             )
         return loss
+
+    def _weighted_loss(
+        self, pred: Tensor, target: Tensor, weights: Optional[Tensor]
+    ) -> Tensor:
+        """Return the mean loss, weighted by `weights` if given."""
+        if weights is None:
+            return self._loss_function(pred, target)
+        elements = self._loss_function(
+            pred, target, weights=weights, return_elements=True
+        )
+        elements = elements.reshape(len(weights), -1).mean(dim=1)
+        # Weighted mean; a batch with all weights 0 gives a loss of 0
+        denominator = weights.sum().clamp_min(torch.finfo(weights.dtype).tiny)
+        return elements.sum() / denominator
 
 
 class IdentityTask(StandardLearnedTask):

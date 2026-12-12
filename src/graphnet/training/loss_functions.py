@@ -17,6 +17,7 @@ from torch.nn.functional import (
     one_hot,
     binary_cross_entropy,
     binary_cross_entropy_with_logits,
+    normalize,
     softplus,
 )
 
@@ -119,7 +120,6 @@ class MSELoss(LossFunction):
 
         elements = torch.mean((prediction - target) ** 2, dim=-1)
         return elements
-
 
 class RMSELoss(MSELoss):
     """Root mean squared error loss."""
@@ -1496,10 +1496,28 @@ class KingLoss(LossFunction):
 
     `1 - mu . x` is computed from the chord between the unit vectors, which
     stays accurate in single precision at sub-degree angles.
+
+    With `width="sigma"` the core width is given directly as `sigma`
+    [rad] instead of `k`, i.e. `kappa = 1 / sigma**2` in place of
+    `4 k (1 + k)`. With `tail="xi"` the tail is given as `xi = 1 / gamma`
+    in (0, 1) instead of `gamma`; with both, the prediction is that of
+    `DirectionReconstructionWithKing`. The loss is analytic in `xi` at
+    `xi = 0` (the von Mises-Fisher limit), so `xi` is better conditioned
+    for training than `gamma`; terms depending on `xi` are evaluated in
+    float64.
     """
 
+    # Models saved before `width` / `tail` existed have neither attribute
+    _width: str = "k"
+    _tail: str = "gamma"
+
     def __init__(
-        self, gamma: Optional[float] = None, eps: float = 1e-6, **kwargs: Any
+        self,
+        gamma: Optional[float] = None,
+        eps: float = 1e-6,
+        width: str = "k",
+        tail: str = "gamma",
+        **kwargs: Any,
     ) -> None:
         """Construct `KingLoss`.
 
@@ -1508,20 +1526,31 @@ class KingLoss(LossFunction):
                 is predicted per event (last column of the prediction).
             eps: Lower bound on `gamma - 1`, which keeps the
                 normalization finite.
+            width: How the width column is read: "k" (default, the
+                spherical Cauchy magnitude, `kappa = 4 k (1 + k)`) or
+                "sigma" (the King width [rad], `kappa = 1 / sigma**2`).
+            tail: How the predicted tail column is read: "gamma" (default,
+                the tail index) or "xi" (`1 / gamma`, in (0, 1)). A fixed
+                `gamma` is given as the tail index either way.
         """
         super().__init__(**kwargs)
         assert gamma is None or gamma > 1, "`gamma` must be larger than 1."
+        assert width in ("k", "sigma")
+        assert tail in ("gamma", "xi")
         self._gamma = gamma
         self._eps = eps
+        self._width = width
+        self._tail = tail
 
     def _forward(self, prediction: Tensor, target: Tensor) -> Tensor:
         """Calculate the King loss for a direction in 3D.
 
         Args:
             prediction: Output of the model, of shape [N, 5] with the
-                direction in columns 0-2, the magnitude `k` in column 3 and
-                the tail index `gamma` in column 4; [N, 4] (no `gamma`) for
-                a fixed tail index.
+                direction in columns 0-2, the magnitude `k` (or `sigma`,
+                see `width`) in column 3 and the tail index `gamma` (or
+                `xi = 1 / gamma`, see `tail`) in column 4; [N, 4] for a
+                fixed tail index.
             target: Target unit vectors, of shape [N, 3].
 
         Returns:
@@ -1533,17 +1562,23 @@ class KingLoss(LossFunction):
         dtype = torch.promote_types(prediction.dtype, torch.float32)
         prediction, target = prediction.to(dtype), target.to(dtype)
         mu = prediction[:, :3]
-        k = prediction[:, 3].clamp(min=0)
+        if self._width == "sigma":
+            kappa = prediction[:, 3].clamp(min=1e-12) ** -2
+        else:
+            k = prediction[:, 3].clamp(min=0)
+            kappa = 4 * k * (1 + k)
+        one_minus_dot = 0.5 * ((mu - target) ** 2).sum(dim=-1)
+        if self._tail == "xi":
+            return self._forward_xi(prediction, kappa, one_minus_dot)
         if self._gamma is None:
             assert prediction.size(1) == 5, "Expected [direction, k, gamma]."
             gamma = prediction[:, 4].clamp(min=1 + self._eps)
         else:
             assert prediction.size(1) == 4, "Expected [direction, k]."
-            gamma = torch.full_like(k, self._gamma)
+            gamma = torch.full_like(kappa, self._gamma)
 
         # c > 0: the normalization tends to 4 pi (uniform) as c -> 0
-        c = (4 * k * (1 + k) / gamma).clamp(min=1e-12)
-        one_minus_dot = 0.5 * ((mu - target) ** 2).sum(dim=-1)
+        c = (kappa / gamma).clamp(min=1e-12)
         # log Z, with 1 - (1 + 2c)**(1 - gamma) = -expm1((1 - gamma) L)
         log_norm = (
             np.log(2 * np.pi)
@@ -1552,6 +1587,33 @@ class KingLoss(LossFunction):
             - torch.log(gamma - 1)
         )
         return gamma * torch.log1p(c * one_minus_dot) + log_norm
+
+    def _forward_xi(
+        self, prediction: Tensor, kappa: Tensor, one_minus_dot: Tensor
+    ) -> Tensor:
+        """King loss with the tail given as `xi = 1 / gamma`, in float64.
+
+        With `c = xi * kappa` the `xi` in `-log(c) - log(gamma - 1)`
+        cancels, leaving terms analytic at `xi = 0`.
+        """
+        if self._gamma is None:
+            assert prediction.size(1) == 5, "Expected [direction, k, xi]."
+            xi = prediction[:, 4].double()
+        else:
+            assert prediction.size(1) == 4, "Expected [direction, k]."
+            xi = torch.full_like(kappa, 1 / self._gamma, dtype=torch.float64)
+        # xi > 0 avoids 0 / 0; xi < 1 is gamma - 1 >= eps
+        xi = xi.clamp(min=1e-8, max=1 / (1 + self._eps))
+        kappa64 = kappa.double().clamp(min=1e-12)
+        u = (1 - xi) * torch.log1p(2 * xi * kappa64) / xi
+        log_norm = (
+            np.log(2 * np.pi)
+            + torch.log(-torch.expm1(-u))
+            - torch.log(kappa64)
+            - torch.log1p(-xi)
+        )
+        nll = torch.log1p(xi * kappa64 * one_minus_dot.double()) / xi
+        return (nll + log_norm).to(kappa.dtype)
 
 
 class StudentTLoss(LossFunction):
@@ -1632,6 +1694,20 @@ class StudentTLoss(LossFunction):
 
 
 class RMSEAdjustedLoss(LossFunction):
+    """Squared error divided by sqrt(1 + target), times `scale`."""
+
+    # Models saved before `scale` existed have no `_scale`
+    _scale: float = 1.0
+
+    def __init__(self, scale: float = 1.0, **kwargs: Any):
+        """Construct `RMSEAdjustedLoss`.
+
+        Args:
+            scale: Overall factor on the loss (its weight relative to the
+                other tasks of a multitask model).
+        """
+        super().__init__(**kwargs)
+        self._scale = float(scale)
 
     def _forward(self, prediction: Tensor, target: Tensor) -> Tensor:
 
@@ -1641,7 +1717,7 @@ class RMSEAdjustedLoss(LossFunction):
         elements = torch.mean(
             (prediction - target) ** 2 / ((1 + target) ** (0.5)), dim=-1
         )
-        return elements
+        return elements * self._scale
 
 
 class PoissonLoss(LossFunction):
@@ -1965,3 +2041,75 @@ class BetaNLLLoss(LossFunction):
         beta = prediction[:, [1]]
         # Calculate the loss
         return self._beta_nll_loss(target, alpha, beta)
+
+
+class FocalCrossEntropyLossSpeedup(FocalCrossEntropyLoss):
+    """`FocalCrossEntropyLoss` with the target-to-class lookup kept on device.
+
+    `FocalCrossEntropyLoss` maps list/dict targets to class indices one
+    event at a time in Python, which costs a GPU->CPU sync per event. This
+    version does the same lookup with tensor operations. Arguments and loss
+    values are the same as `FocalCrossEntropyLoss`, apart from the optional
+    overall `scale` of the loss (default 1, i.e. unchanged), which sets the
+    task's weight relative to the other tasks of a multitask model.
+    """
+
+    # Default for objects pickled before `scale` existed (old model.pth files)
+    _scale = 1.0
+
+    def __init__(
+        self,
+        options: Union[int, List[Any], Dict[Any, int]],
+        ratio: float = 1,
+        gamma: float = 2,
+        alpha: float = 1,
+        scale: float = 1.0,
+        *args: Any,
+        **kwargs: Any,
+    ):
+        """Construct FocalCrossEntropyLossSpeedup."""
+        super().__init__(options, ratio, gamma, alpha, *args, **kwargs)
+        self._scale = scale
+
+        if isinstance(self._options, dict):
+            keys = [int(key) for key in self._options.keys()]
+            classes = list(self._options.values())
+        elif isinstance(self._options, list):
+            keys = [int(key) for key in self._options]
+            classes = list(range(len(self._options)))
+        else:
+            keys, classes = [], []
+
+        # Not persistent, so state dicts are the same as for the parent
+        self.register_buffer(
+            "_option_keys", torch.tensor(keys, dtype=torch.long), persistent=False
+        )
+        self._option_keys: Tensor
+        self.register_buffer(
+            "_option_classes",
+            torch.tensor(classes, dtype=torch.long),
+            persistent=False,
+        )
+        self._option_classes: Tensor
+
+    def _forward(self, prediction: Tensor, target: Tensor) -> Tensor:
+        """Compute focal loss, mapping targets to classes on device."""
+        if isinstance(self._options, int):
+            return self._scale * super()._forward(prediction, target)
+
+        # Truncate like `int(value)` in the parent, then find each target's
+        # option. Every target must be in `options`; checked on device so
+        # it does not sync (fails as a device-side assert).
+        target_long = target.reshape(-1).to(torch.long)
+        match = target_long.unsqueeze(1) == self._option_keys.unsqueeze(0)
+        torch._assert_async(match.any(dim=1).all())
+        target_integer = self._option_classes[match.to(torch.long).argmax(dim=1)]
+
+        target_one_hot: Tensor = one_hot(target_integer, self._nb_classes).to(
+            prediction.device
+        )
+
+        cross_loss = self._loss(prediction.float(), target_one_hot.float())
+
+        p_t = torch.exp(-cross_loss)
+        return self._scale * (1 - p_t) ** self._gamma * cross_loss

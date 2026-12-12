@@ -5,6 +5,7 @@ from typing import Any
 import numpy as np
 import torch
 from torch import Tensor
+from torch.nn.functional import softplus
 
 from graphnet.models.task import StandardLearnedTask
 from graphnet.utilities.maths import eps_like
@@ -465,3 +466,61 @@ class StochasticityReconstruction(StandardLearnedTask):
     def _forward(self, x: Tensor) -> Tensor:
         # Leave as is
         return x
+
+
+class DirectionReconstructionWithKing(StandardLearnedTask):
+    """Reconstructs direction with a per-event King-function uncertainty.
+
+    Pair with `KingLoss(width="sigma", tail="xi")`. Output columns are
+    (dir_x, dir_y, dir_z, sigma [rad], xi), with tail weight xi = 1/gamma
+    (xi -> 0: Gaussian/vMF; xi -> 1: heaviest tail).
+    """
+
+    default_target_labels = ["direction"]  # contains dir_x, dir_y, dir_z
+    default_prediction_labels = [
+        "dir_x_pred",
+        "dir_y_pred",
+        "dir_z_pred",
+        "direction_sigma",
+        "direction_xi",
+    ]
+    nb_inputs = 5
+
+    def __init__(
+        self,
+        *args,
+        sigma_min: float = 1e-4,
+        xi_min: float = 1e-6,
+        xi_max: float = 1.0 - 1e-3,
+        **kwargs,
+    ):
+        """Initialise DirectionReconstructionWithKing.
+
+        Args:
+            sigma_min: Lower bound on sigma in radians.
+            xi_min: Lower bound on xi = 1/gamma (> 0).
+            xi_max: Upper bound on xi (< 1, where the planar King function
+                stops being normalisable).
+        """
+        assert sigma_min > 0.0 and 0.0 < xi_min < xi_max < 1.0
+        super().__init__(*args, **kwargs)
+        self._sigma_min = sigma_min
+        self._xi_min = xi_min
+        self._xi_max = xi_max
+
+    def _forward(self, x: Tensor) -> Tensor:
+        direction = x[:, :3]
+        direction = direction / (
+            torch.linalg.vector_norm(direction, dim=1, keepdim=True)
+            + eps_like(x)
+        )
+        # softplus behaves like exp for small values, so sigma is effectively
+        # learned in log-space across orders of magnitude.
+        sigma = softplus(x[:, 3]) + self._sigma_min
+        # Linear sigmoid map; sigmoid(0) gives xi ~ 0.5 (gamma ~ 2).
+        xi = self._xi_min + (self._xi_max - self._xi_min) * torch.sigmoid(
+            x[:, 4]
+        )
+        return torch.cat(
+            [direction, sigma.unsqueeze(1), xi.unsqueeze(1)], dim=1
+        )

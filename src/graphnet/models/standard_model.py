@@ -173,10 +173,24 @@ class StandardModel(EasySyntax):
                     [d[attribute].reshape(-1) for d in data], dim=0
                 )
 
-        return [
+        losses = [
             task.compute_loss(pred, data_merged)
             for task, pred in zip(self._tasks, preds)
         ]
+        if self.training:
+            # Training value of each task loss, averaged over the epoch: as
+            # validation's i_loss_<i> (with its loss scale, before any loss
+            # schedule), so the two can be compared directly
+            for i, loss in enumerate(losses):
+                self.log(
+                    f"train_i_loss_{i}",
+                    loss.detach(),
+                    on_step=False,
+                    on_epoch=True,
+                    batch_size=len(preds[0]),
+                    sync_dist=True,
+                )
+        return losses
 
     def compute_loss(
         self, preds: Tensor, data: List[Data], verbose: bool = False
