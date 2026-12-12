@@ -15,6 +15,18 @@ from graphnet.utilities.logging import Logger
 if TYPE_CHECKING:
     from graphnet.data.dataset import Dataset
 
+# Environment variable naming the directory of the selection caches (resolved
+# indices and query values); `/tmp` if unset. The values caches can be large
+# (one table column set per database file), so point it at a disk with room.
+CACHE_DIR_VARIABLE = "GRAPHNET_SELECTION_CACHE_DIR"
+
+
+def selection_cache_dir() -> str:
+    """Directory of the selection caches (created if missing)."""
+    directory = os.environ.get(CACHE_DIR_VARIABLE) or "/tmp"
+    os.makedirs(directory, exist_ok=True)
+    return directory
+
 
 class StringSelectionResolver(Logger):
     """Resolve string-based selection to event indices.
@@ -163,7 +175,7 @@ class StringSelectionResolver(Logger):
         path_string = path if isinstance(path, str) else "-".join(path)
         unique_string = f"{path_string}-{truth_table}-{selection}"
         hex = hashlib.sha256(unique_string.encode("utf-8")).hexdigest()
-        cache_path = f"/tmp/selection-{hex}.json"
+        cache_path = os.path.join(selection_cache_dir(), f"selection-{hex}.json")
         return cache_path
 
     def _get_values_cache_path(self, variables: List[str]) -> str:
@@ -175,7 +187,7 @@ class StringSelectionResolver(Logger):
         variables_string = "-".join(variables)
         unique_string = f"{path_string}-{truth_table}-{variables_string}"
         hex = hashlib.sha256(unique_string.encode("utf-8")).hexdigest()
-        cache_path = f"/tmp/values-{hex}.csv"
+        cache_path = os.path.join(selection_cache_dir(), f"values-{hex}.csv")
         return cache_path
 
     def _load_index_cache(self, cache_path: str) -> List[int]:
