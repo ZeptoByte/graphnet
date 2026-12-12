@@ -1199,3 +1199,41 @@ class NodesAsPulsesBundle(NodeDefinition):
                 ]
                 
         return graph
+
+
+class PreSummarizedPulses(NodeDefinition):
+
+    def __init__(
+        self,
+        input_feature_names: Optional[List[str]] = None,
+    ) -> None:
+
+        super().__init__(input_feature_names=input_feature_names)
+
+        # time
+        if input_feature_names is None:
+            input_feature_names = [
+                "dom_x",
+                "dom_y",
+                "dom_z",
+                "dom_time",
+                "dom_qtot",
+                "charge_after_10_sat",
+                "charge_after_50_sat",
+                "charge_after_100_sat",
+            ]
+
+        self.n_features = len(input_feature_names)
+        self.all_features = input_feature_names
+        self.feature_indexes = {
+            feat: self.all_features.index(feat) for feat in input_feature_names
+        }
+
+    def _define_output_feature_names(
+        self, input_feature_names: List[str]
+    ) -> List[str]:
+        return input_feature_names[:-1]
+
+    def _construct_nodes(self, x: torch.Tensor) -> Tuple[Data, List[str]]:
+         
+        return x

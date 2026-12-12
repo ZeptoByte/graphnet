@@ -165,11 +165,21 @@ class DataRepresentation(Model):
         # Transform to pytorch tensor
         input_features = torch.tensor(input_features, dtype=self.dtype)
 
+        # Time that the standardisation subtracts per event (if it does)
+        time_shift = self._detector.time_shift(
+            input_features, input_feature_names
+        )
+
         # Standardize / Scale final data features
         input_features = self._detector(input_features, input_feature_names)
 
         # Create data & get new final data feature names
         data = Data(x=input_features)
+
+        # Attach the per-event time shift (ns), so that labels in absolute
+        # time (e.g. the vertex time) can be put in the time frame of `x`
+        if time_shift is not None:
+            data["time_shift"] = time_shift.reshape(1).to(torch.float64)
 
         # Attach number of pulses as static attribute.
         data.n_pulses = torch.tensor(len(input_features), dtype=torch.int32)

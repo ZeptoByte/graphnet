@@ -14,4 +14,5 @@ from .nodes import (
     NodeAsDOMTimeSeries,
     IceMixNodes,
     ClusterSummaryFeatures,
+    PreSummarizedPulses,
 )

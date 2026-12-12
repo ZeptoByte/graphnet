@@ -18,6 +18,7 @@ from .graphs import (
     NodeAsDOMTimeSeries,
     IceMixNodes,
     ClusterSummaryFeatures,
+    PreSummarizedPulses,
 )
 from .images import (
     ExamplePrometheusGridDefinition,

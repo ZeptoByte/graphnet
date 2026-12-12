@@ -470,3 +470,104 @@ class IceCubeUpgrade(Detector):
 
     def _pmt_area(self, x: torch.tensor) -> torch.tensor:
         return x / 0.05
+
+
+class IceCubePreSummarized(Detector):
+    """`Detector` class for IceCube-Bundle Rejection."""
+
+    geometry_table_path = os.path.join(
+        ICECUBE_GEOMETRY_TABLE_DIR, "icecube86.parquet"
+    )
+    xyz = ["dom_x", "dom_y", "dom_z"]
+    string_id_column = "string"
+    sensor_id_column = "sensor_id"
+
+    def time_shift(
+        self, input_features: torch.tensor, input_feature_names: list
+    ) -> torch.tensor:
+        """Time of the event's first hit: `_dom_time` measures from it."""
+        if "dom_time" not in input_feature_names:
+            return None
+        column = input_features[:, input_feature_names.index("dom_time")]
+        return torch.min(column)
+
+    def feature_map(self) -> Dict[str, Callable]:
+        """Map standardization functions to each dimension of input data."""
+        feature_map = {
+            "dom_x": self._dom_xyz,
+            "dom_y": self._dom_xyz,
+            "dom_z": self._dom_xyz,
+            "dom_time": self._dom_time,
+            "dom_qtot": self._charge,
+        }
+
+        charge_after_t_threholds = [
+            5,
+            10,
+            15,
+            20,
+            25,
+            30,
+            35,
+            40,
+            45,
+            50,
+            60,
+            70,
+            80,
+            90,
+            100,
+            250,
+            500,
+        ]
+        extra_features = [
+            f"charge_after_{t}" for t in charge_after_t_threholds
+        ]
+        extra_features_sat = [f'charge_after_{t}_sat' for t in charge_after_t_threholds]
+        dict_extra_features = {feat: self._charge for feat in extra_features}
+        dict_extra_features_sat = {feat: self._charge for feat in extra_features_sat}
+        
+
+        feature_map.update(dict_extra_features)
+        feature_map.update(dict_extra_features_sat)
+
+        # Binary per-DOM flags (see PreSummarizedPulsesMasked): left as they are
+        for flag in ("is_bright_dom", "is_errata_dom", "is_saturated_dom"):
+            feature_map[flag] = self._dom_cond
+
+        # Time [ns] after the DOM's first pulse at which t % of the DOM's
+        # charge has arrived (0 if not reached; at most 750 ns)
+        time_after_percentages = [1, 5, 10, 50, 75, 90, 95]
+        for t in time_after_percentages:
+            feature_map[f"time_after_{t}"] = self._time_after
+            feature_map[f"time_after_{t}_sat"] = self._time_after
+        return feature_map
+
+    def _time_after(self, x: torch.tensor) -> torch.tensor:
+        # Relative times of 0 to 750 ns, scaled to [0, 1]
+        return x / 750.0
+
+    def _dom_xyz(self, x: torch.tensor) -> torch.tensor:
+        return x / 500.0
+
+    def _dom_time(self, x: torch.tensor) -> torch.tensor:
+        return (x - torch.min(x)) / 3.0e4
+
+    def _adjusted_time(self, x: torch.tensor) -> torch.tensor:
+        return x / 3.0e4
+
+    def _qcumsum(self, x: torch.tensor) -> torch.tensor:
+        return x / 25
+
+    def _charge(self, x: torch.tensor) -> torch.tensor:
+
+        return torch.log10(x + 1)
+
+    def _rde(self, x: torch.tensor) -> torch.tensor:
+        return (x - 1.25) / 0.25
+
+    def _pmt_area(self, x: torch.tensor) -> torch.tensor:
+        return x / 0.05
+
+    def _dom_cond(self, x: torch.tensor) -> torch.tensor:
+        return x

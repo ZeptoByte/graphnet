@@ -28,6 +28,8 @@ from graphnet.deployment.deployment_module import (
 )
 from graphnet.data.extractors.icecube import I3FeatureExtractor
 from graphnet.models import Model
+from graphnet.models.auxiliary_model import resolve_task_selection
+from graphnet.models.task.classification import MulticlassClassificationTask
 from graphnet.utilities.imports import has_icecube_package
 
 if has_icecube_package() or TYPE_CHECKING:
@@ -258,60 +260,118 @@ class I3InferenceModule(DeploymentModule):
 
     def __call__(self, frame: I3Frame) -> bool:
         """Write predictions from model(s) to frame."""
-        if self._requirements is not None and not self._requirements(frame):
+        if not self._accepts(frame):
             return True
+        self._set_num_threads()
+        start = perf_counter()
+        graphs = self._prepare(frame)
+        represented = perf_counter()
+        outputs = self._infer([graphs])[0]
+        inferred = perf_counter()
+        self._write_outputs(
+            frame,
+            outputs,
+            {
+                "data_repr_time": represented - start,
+                "inference_time": inferred - represented,
+            },
+        )
+        return True
+
+    def _accepts(self, frame: I3Frame) -> bool:
+        """Return True if inference is run on `frame` (`requirements`)."""
+        return self._requirements is None or bool(self._requirements(frame))
+
+    def _set_num_threads(self) -> None:
         if self._num_threads is not None:
             torch.set_num_threads(self._num_threads)
-        start = perf_counter()
-        # Extract the pulses once for all models
+
+    def _prepare(self, frame: I3Frame) -> List[Optional[Data]]:
+        """Build each model's graph of `frame` (None if it has no pulses).
+
+        The pulses are extracted once for all models.
+        """
         feature_dicts = [extractor(frame) for extractor in self._i3_extractors]
-        graphs = [
+        return [
             self._create_graph(feature_dicts, deployed)
             for deployed in self._deployed
         ]
-        represented = perf_counter()
 
-        # Inference; relative times -> absolute times
-        outputs = []
-        for deployed, data in zip(self._deployed, graphs):
-            predictions = self._apply_model(data=data, deployed=deployed)
-            predictions, references = add_time_references(
-                predictions, data, deployed.columns, deployed.reference_times
-            )
-            for column, attribute in _model_references(deployed.model).items():
-                if column in deployed.columns:
-                    references[attribute] = (
-                        float(data[attribute].reshape(-1)[0])
-                        if data is not None
-                        else float("nan")
-                    )
-            outputs.append(
-                _ModelOutput(
-                    name=deployed.name,
-                    values=dict(zip(deployed.columns, predictions[0])),
-                    references=references,
-                    has_pulses=data is not None,
+    def _infer(
+        self, events: Sequence[Sequence[Optional[Data]]]
+    ) -> List[List[_ModelOutput]]:
+        """Apply the models to a batch of events.
+
+        Arguments:
+            events: Per event, the graphs from `_prepare`.
+
+        Returns:
+            Per event, the output of each model, with relative time
+            predictions turned into absolute times.
+        """
+        outputs: List[List[_ModelOutput]] = [[] for _ in events]
+        for index, deployed in enumerate(self._deployed):
+            graphs = [event[index] for event in events]
+            predictions = self._apply_model(graphs, deployed)
+            model_references = _model_references(deployed.model)
+            for event_outputs, data, event_predictions in zip(
+                outputs, graphs, predictions
+            ):
+                values, references = add_time_references(
+                    event_predictions[np.newaxis],
+                    data,
+                    deployed.columns,
+                    deployed.reference_times,
                 )
-            )
-        inferred = perf_counter()
+                for column, attribute in model_references.items():
+                    if column in deployed.columns:
+                        references[attribute] = (
+                            float(data[attribute].reshape(-1)[0])
+                            if data is not None
+                            else float("nan")
+                        )
+                event_outputs.append(
+                    _ModelOutput(
+                        name=deployed.name,
+                        values=dict(zip(deployed.columns, values[0])),
+                        references=references,
+                        has_pulses=data is not None,
+                    )
+                )
+        return outputs
 
-        # Submit to frame
+    def _write_outputs(
+        self,
+        frame: I3Frame,
+        outputs: List[_ModelOutput],
+        runtimes: Dict[str, float],
+    ) -> None:
+        """Write the outputs of one event, and its runtimes if recorded.
+
+        Arguments:
+            frame: The event's frame.
+            outputs: The event's outputs from `_infer`.
+            runtimes: Seconds spent on the event's `data_repr_time` and
+                `inference_time`, and any further entries of the runtime
+                map.
+        """
+        start = perf_counter()
         self._write(frame=frame, outputs=outputs)
-        written = perf_counter()
         if self._record_runtimes:
+            write_time = perf_counter() - start
             self._put(
                 frame,
                 self._runtimes_key(),
                 I3MapStringDouble(
                     {
-                        "data_repr_time": represented - start,
-                        "inference_time": inferred - represented,
-                        "write_time": written - inferred,
-                        "total_time": written - start,
+                        **runtimes,
+                        "write_time": write_time,
+                        "total_time": runtimes["data_repr_time"]
+                        + runtimes["inference_time"]
+                        + write_time,
                     }
                 ),
             )
-        return True
 
     def _runtimes_key(self) -> str:
         return self._deployed[0].name + "_Speed"
@@ -341,34 +401,45 @@ class I3InferenceModule(DeploymentModule):
         frame.Put(key, value)
 
     def _apply_model(
-        self, data: Optional[Data], deployed: _DeployedModel
+        self, graphs: Sequence[Optional[Data]], deployed: _DeployedModel
     ) -> np.ndarray:
-        """Apply model to `Data`: all tasks, shape [1, n_columns].
+        """Apply a model to a batch of graphs, in one pass.
 
-        An event without pulses gets NaN in every column.
+        Returns:
+            All tasks' outputs, shape [n_events, n_columns]. Events without
+            pulses (None) get NaN in every column.
         """
         n_columns = len(deployed.columns)
-        if data is None:
+        predictions = np.full((len(graphs), n_columns), np.nan)
+        present = [i for i, data in enumerate(graphs) if data is not None]
+        if len(present) < len(graphs):
             self.warning(
-                f"Event without pulses - padding the {deployed.name} "
-                "predictions with NaN."
+                f"{len(graphs) - len(present)} event(s) without pulses - "
+                f"padding the {deployed.name} predictions with NaN."
             )
-            return np.full((1, n_columns), np.nan)
-        predictions = concatenate_task_outputs(
-            self._inference(data, deployed.model)
-        )
-        if predictions.shape != (1, n_columns):
+        if len(present) == 0:
+            return predictions
+        batch = Batch.from_data_list([graphs[i] for i in present])
+        with torch.no_grad():
+            outputs = self._inference(batch.to(self._device), deployed.model)
+        batch_predictions = concatenate_task_outputs(outputs)
+        if batch_predictions.shape != (len(present), n_columns):
             raise ValueError(
                 f"{deployed.name}: predictions have shape "
-                f"{predictions.shape}, but there are {n_columns} prediction "
-                f"columns {deployed.columns}."
+                f"{batch_predictions.shape} for {len(present)} events, but "
+                f"there are {n_columns} prediction columns "
+                f"{deployed.columns}."
             )
+        predictions[present] = batch_predictions
         return predictions
 
     def _create_data_representation(self, frame: I3Frame) -> Optional[Batch]:
         """Process Physics I3Frame into the (first) model's graph."""
         feature_dicts = [extractor(frame) for extractor in self._i3_extractors]
-        return self._create_graph(feature_dicts, self._deployed[0])
+        data = self._create_graph(feature_dicts, self._deployed[0])
+        if data is None:
+            return None
+        return Batch.from_data_list([data]).to(self._device)
 
     def _extract_feature_array_from_frame(self, frame: I3Frame) -> np.ndarray:
         """Apply the I3FeatureExtractors to the I3Frame.
@@ -418,16 +489,15 @@ class I3InferenceModule(DeploymentModule):
 
     def _create_graph(
         self, feature_dicts: List[Dict[str, Any]], deployed: _DeployedModel
-    ) -> Optional[Batch]:
+    ) -> Optional[Data]:
         """Build a model's graph from the extracted pulses (None if empty)."""
         input_features = self._feature_array(feature_dicts, deployed.features)
         if len(input_features) == 0:
             return None
-        data = deployed.model._graph_definition(
+        return deployed.model._graph_definition(
             input_features=input_features,
             input_feature_names=deployed.features,
         )
-        return Batch.from_data_list([data]).to(self._device)
 
 
 class I3ParticleInferenceModule(I3InferenceModule):
@@ -572,4 +642,106 @@ class I3MultipleModelInferenceModule(I3InferenceModule):
                 **output.references,
             }.items():
                 scores[output.name + "_" + column] = float(value)
+        self._put(frame, self._key_name, I3MapStringDouble(scores))
+
+
+class I3MultitaskInferenceModule(I3MultipleModelInferenceModule):
+    """Write the predictions of multitask models into one map.
+
+    For multitask models such as the v6/v7 transformers: the selected tasks
+    of each model are written to one `I3MapStringDouble` named `key_name`,
+    each column under `<model_name>_<column>` (and its references under
+    `<model_name>_<attribute>`). Tasks that are not selected are not
+    written; backbones with `set_active_tasks` (e.g. v7) also skip their
+    heads. A two-class `MulticlassClassificationTask` is written as the
+    probability of its first class only, as the two sum to one.
+    """
+
+    def __init__(
+        self,
+        key_name: str,
+        tasks: Optional[Dict[str, Sequence[Union[int, str]]]] = None,
+        first_class_only: bool = True,
+        **kwargs: Any,
+    ):
+        """Construct `I3MultitaskInferenceModule`.
+
+        Arguments:
+            key_name: Name of the `I3MapStringDouble` in the frame. Runtimes
+                (`record_runtimes`) are written as `<key_name>_Speed`.
+            tasks: Per model name, the tasks to run and write, as task
+                indices and/or task labels (prediction or target labels),
+                e.g. `{"MT_v7": ["starting_neutrino", 7]}`. Models not
+                listed write all their tasks.
+            first_class_only: If True, write only the first-class
+                probability of two-class classification tasks.
+            **kwargs: Arguments of `I3InferenceModule`.
+        """
+        super().__init__(key_name=key_name, **kwargs)
+        tasks = dict(tasks or {})
+        unknown = set(tasks) - {deployed.name for deployed in self._deployed}
+        assert not unknown, f"tasks: unknown model names {unknown}"
+
+        # Per model: the tasks to compute (None: all) and the written columns
+        self._active_tasks: Dict[str, Optional[List[int]]] = {}
+        self._written_columns: Dict[str, List[str]] = {}
+        for deployed in self._deployed:
+            model_tasks = list(deployed.model._tasks)
+            selected = None
+            if deployed.name in tasks:
+                selected = resolve_task_selection(
+                    tasks[deployed.name],
+                    [
+                        list(task._prediction_labels)
+                        + list(task._target_labels)
+                        for task in model_tasks
+                    ],
+                )
+            self._active_tasks[deployed.name] = selected
+
+            # The columns of each task, in task order
+            written = []
+            start = 0
+            for index, task in enumerate(model_tasks):
+                width = len(task._prediction_labels)
+                columns = deployed.columns[start : start + width]
+                start += width
+                if selected is not None and index not in selected:
+                    continue
+                if (
+                    first_class_only
+                    and isinstance(task, MulticlassClassificationTask)
+                    and width == 2
+                ):
+                    columns = columns[:1]
+                written += columns
+            assert start == len(deployed.columns), (
+                f"{deployed.name}: the tasks have {start} prediction labels, "
+                f"but there are {len(deployed.columns)} prediction columns."
+            )
+            self._written_columns[deployed.name] = written
+
+    def _apply_model(
+        self, graphs: Sequence[Optional[Data]], deployed: _DeployedModel
+    ) -> np.ndarray:
+        """Apply the model, computing only the selected task heads."""
+        selected = self._active_tasks[deployed.name]
+        setter = getattr(deployed.model.backbone, "set_active_tasks", None)
+        if selected is None or setter is None:
+            return super()._apply_model(graphs, deployed)
+        setter(selected)  # the other tasks' outputs are NaN
+        try:
+            return super()._apply_model(graphs, deployed)
+        finally:
+            setter(None)
+
+    def _write(self, frame: I3Frame, outputs: List[_ModelOutput]) -> None:
+        scores: Dict[str, float] = {}
+        for output in outputs:
+            for column in self._written_columns[output.name]:
+                scores[output.name + "_" + column] = float(
+                    output.values[column]
+                )
+            for attribute, value in output.references.items():
+                scores[output.name + "_" + attribute] = float(value)
         self._put(frame, self._key_name, I3MapStringDouble(scores))

@@ -28,6 +28,19 @@ class Detector(Model):
         super().__init__(name=__name__, class_name=self.__class__.__name__)
         self._replace_with_identity = replace_with_identity
 
+    def time_shift(
+        self, input_features: torch.tensor, input_feature_names: List[str]
+    ) -> Optional[torch.tensor]:
+        """Time (ns) that `feature_map` subtracts from the event's times.
+
+        Called with the raw features of one event, before they are
+        standardised. `None` (default): the times are not shifted per event.
+        Detectors whose standardisation shifts the times by an amount that
+        depends on the event (e.g. to the first hit) return that amount, so
+        that labels in absolute time can be put in the same frame.
+        """
+        return None
+
     @abstractmethod
     def feature_map(self) -> Dict[str, Callable]:
         """List of features used/assumed by inheriting `Detector` objects."""
