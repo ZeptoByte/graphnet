@@ -1,10 +1,12 @@
 """Classes for performing embedding of input data."""
 
+import math
+
 import torch
 import torch.nn as nn
 from torch.functional import Tensor
 
-from typing import Dict, Optional, Tuple, Union
+from typing import Dict, Optional, Sequence, Tuple, Union, List
 
 from pytorch_lightning import LightningModule
 from torch_geometric.utils import add_self_loops
@@ -333,6 +335,111 @@ class FourierEncoder(LightningModule):
             )
 
         return torch.cat(embeddings, -1)
+
+
+class SensorEmbedding(LightningModule):
+    """Embed node features `[N, F]` into `[N, P]`.
+
+    Appends fixed Fourier features `sin(w c)`, `cos(w c)` of the space and
+    time columns before a two-layer MLP and a `LayerNorm`, following the
+    kaggle competition 2nd place solution (see arXiv:2310.15674) and the
+    positional encoding of arXiv:1706.03762. The frequencies are not learned,
+    given prior work shows training with fixed frequencies is effective 
+    (see arXiv:2006.10739). They come from `n_wavelengths` geometrically
+    spaced wavelengths in `wavelength_range` (metres), converted to
+    `w = 2 * pi * scale / lam`; time uses the same wavelengths divided by
+    the speed of light (relativistic muon in ice)`.
+    """
+
+    def __init__(
+        self,
+        n_features: int,
+        pulse_dim: int,
+        space_columns: Sequence[int] = (0, 1, 2),
+        time_column: Optional[int] = 3,
+        n_wavelengths: int = 8,
+        wavelength_range: Tuple[float, float] = (25.0, 1000.0),
+        space_scale: float = 500.0,
+        time_scale: float = 3e4,
+        speed_of_light: float = 0.299792458,
+    ) -> None:
+        """Construct `SensorEmbedding`.
+
+        Args:
+            n_features: Number of input columns `F`.
+            pulse_dim: Output width `P`.
+            space_columns: Columns holding the position coordinates.
+            time_column: Column holding the time, or `None` to leave time
+                unencoded (needed when `n_features < 4`).
+            n_wavelengths: Number of wavelengths in each ladder.
+            wavelength_range: Smallest and largest wavelength in metres. The
+                largest should cover the detector's extent, or the longest
+                feature wraps around.
+            space_scale: Metres per normalised unit of a space column. The
+                default is the standard graphnet scale (x/500 m).
+            time_scale: Nanoseconds per normalised unit of the time column.
+                default is the standard graphnet scale (t/3e4 ns).
+            speed_of_light: Metres per nanosecond, relating the time ladder
+                to the space ladder (about 0.22 in ice, ~0.3 Muon Speed).
+        """
+        super().__init__()
+        lo, hi = wavelength_range
+        if not 0 < lo <= hi:
+            raise ValueError(f"Need 0 < lo <= hi, got {wavelength_range}.")
+        if n_wavelengths < 1:
+            raise ValueError(f"n_wavelengths must be >= 1: {n_wavelengths}")
+        if min(space_scale, time_scale, speed_of_light) <= 0:
+            raise ValueError("Scales and speed_of_light must be positive.")
+        columns = list(space_columns)
+        if time_column is not None:
+            columns.append(time_column)
+        if len(set(columns)) != len(columns):
+            raise ValueError(f"Columns must be distinct, got {columns}.")
+        if not all(0 <= c < n_features for c in columns):
+            raise ValueError(f"Columns {columns} not in [0, {n_features}).")
+
+        # Built in float64, stored as float32. Space columns share one
+        # ladder; the time ladder is the same wavelengths as durations.
+        metres = torch.logspace(
+            math.log10(lo), math.log10(hi), n_wavelengths, dtype=torch.float64
+        )
+        space = 2.0 * math.pi * space_scale / metres
+        time = 2.0 * math.pi * time_scale * speed_of_light / metres
+        freqs = [space] * len(space_columns)
+        if time_column is not None:
+            freqs.append(time)
+
+        # Derived from the constructor arguments, so kept out of the state
+        # dict: a config change cannot be undone by loading a checkpoint.
+        self.register_buffer(
+            "columns",
+            torch.tensor(columns, dtype=torch.long).repeat_interleave(
+                n_wavelengths
+            ),
+            persistent=False,
+        )
+        self.register_buffer(
+            "freqs", torch.cat(freqs).float(), persistent=False
+        )
+        self.mlp = nn.Sequential(
+            nn.Linear(
+                n_features + 2 * len(columns) * n_wavelengths, pulse_dim
+            ),
+            nn.GELU(approximate="tanh"),
+            nn.Linear(pulse_dim, pulse_dim),
+            nn.LayerNorm(pulse_dim),
+        )
+
+    def forward(self, x: Tensor) -> Tensor:
+        """Embed nodes."""
+        # Phases reach thousands of radians for fine ladders, so compute them
+        # in float32 even when `x` is half precision.
+        angles = x.index_select(1, self.columns).float() * self.freqs  # [N, M]
+        return self.mlp(
+            torch.cat(
+                [x, angles.sin().to(x.dtype), angles.cos().to(x.dtype)], dim=-1
+            )
+        )
 
 
 def signed_four_distance(
