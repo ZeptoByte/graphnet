@@ -9,6 +9,8 @@ import torch
 import torch.nn as nn
 from torch import Tensor
 
+from graphnet.models.transformer.latent_readout import ReadoutHead
+
 class TrainingScheduler:
     """Training-only parts of `MultiTaskBundleRejection`.
 
@@ -24,9 +26,8 @@ class TrainingScheduler:
 
     The model using it must be an `nn.Module` (a graphnet `Model`) and
     define `n_tasks`, `n_latents`, `n_shared_latents`, `n_core`,
-    `hidden_dim`, `task_out_dim` and `head_latents` before calling
-    `_init_training`, and the method `_make_head(n_in)` (a readout head,
-    called on latents `[B, M, D]`).
+    `hidden_dim`, `task_out_dim`, `head_latents`, `readout`, `pool_heads`
+    and `readout_rank` before calling `_init_training`.
     """
 
     # ------------------------------------------------------------ setup
@@ -296,6 +297,18 @@ class TrainingScheduler:
             return None
         calls, self._aux_buffer = self._aux_buffer, []
         return [torch.cat(parts, dim=0) for parts in zip(*calls)]
+
+    def _make_head(self, n_in: int) -> ReadoutHead:
+        """Auxiliary readout head (pooling, linear layer, GELU) for `n_in`
+        latents, with the model's readout settings."""
+        return ReadoutHead(
+            n_in,
+            self.hidden_dim,
+            self.task_out_dim,
+            self.readout,
+            self.pool_heads,
+            self.readout_rank,
+        )
 
     def drop_auxiliary_heads(self) -> None:
         """Remove the auxiliary heads (keep the auxiliary latents)."""

@@ -652,8 +652,7 @@ class I3MultitaskInferenceModule(I3MultipleModelInferenceModule):
     of each model are written to one `I3MapStringDouble` named `key_name`,
     each column under `<model_name>_<column>` (and its references under
     `<model_name>_<attribute>`). Tasks that are not selected are not
-    written; backbones with `set_active_tasks` (e.g. v7) also skip their
-    heads. A two-class `MulticlassClassificationTask` is written as the
+    written. A two-class `MulticlassClassificationTask` is written as the
     probability of its first class only, as the two sum to one.
     """
 
@@ -682,8 +681,7 @@ class I3MultitaskInferenceModule(I3MultipleModelInferenceModule):
         unknown = set(tasks) - {deployed.name for deployed in self._deployed}
         assert not unknown, f"tasks: unknown model names {unknown}"
 
-        # Per model: the tasks to compute (None: all) and the written columns
-        self._active_tasks: Dict[str, Optional[List[int]]] = {}
+        # Per model: the written columns of the selected tasks (None: all)
         self._written_columns: Dict[str, List[str]] = {}
         for deployed in self._deployed:
             model_tasks = list(deployed.model._tasks)
@@ -697,7 +695,6 @@ class I3MultitaskInferenceModule(I3MultipleModelInferenceModule):
                         for task in model_tasks
                     ],
                 )
-            self._active_tasks[deployed.name] = selected
 
             # The columns of each task, in task order
             written = []
@@ -720,20 +717,6 @@ class I3MultitaskInferenceModule(I3MultipleModelInferenceModule):
                 f"but there are {len(deployed.columns)} prediction columns."
             )
             self._written_columns[deployed.name] = written
-
-    def _apply_model(
-        self, graphs: Sequence[Optional[Data]], deployed: _DeployedModel
-    ) -> np.ndarray:
-        """Apply the model, computing only the selected task heads."""
-        selected = self._active_tasks[deployed.name]
-        setter = getattr(deployed.model.backbone, "set_active_tasks", None)
-        if selected is None or setter is None:
-            return super()._apply_model(graphs, deployed)
-        setter(selected)  # the other tasks' outputs are NaN
-        try:
-            return super()._apply_model(graphs, deployed)
-        finally:
-            setter(None)
 
     def _write(self, frame: I3Frame, outputs: List[_ModelOutput]) -> None:
         scores: Dict[str, float] = {}

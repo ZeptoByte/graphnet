@@ -757,8 +757,8 @@ class LatentAnchorBias(LightningModule):
     Each query has an anchor `a` (space in units of `axis_scale` metres, 
     time in units of `axis_scale / speed` ns, i.e. in light-travel distance), 
     learned likethe query anchors of Anchor DETR (see arXiv:2109.07107). With
-    `v = speed * exp(log_speed)`, a propagation speed (e.g. muon velocity
-    in the medium) times a learned correction:
+    `v = speed * exp(log_speed)`, a propagation speed (e.g. muon velocity or 
+    light speed in the medium) times a learned correction:
 
         d = sqrt(|x - a_xyz|^2 + 1),   r = v * (t - a_t) - d
 
@@ -1062,7 +1062,7 @@ class LatentCrossAttention(LightningModule):
         return (latents.unsqueeze(0) if shared else latents) + out # residual
 
 
-class AttentionPool(LightningModule):
+class LatentAttentionPool(LightningModule):
     """Pool a set of tokens `[B, M, D]` into `[B, D]` with learned weights.
 
     The `D` channels are split into `num_heads` heads; each head scores
@@ -1076,7 +1076,7 @@ class AttentionPool(LightningModule):
     """
 
     def __init__(self, dim: int, num_heads: int) -> None:
-        """Construct `AttentionPool`.
+        """Construct `LatentAttentionPool`.
 
         Args:
             dim: Token width `D`.

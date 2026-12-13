@@ -26,7 +26,7 @@ import torch.nn as nn
 from pytorch_lightning import LightningModule
 from torch import Tensor
 
-from graphnet.models.components.attention_blocks import AttentionPool
+from graphnet.models.components.attention_blocks import LatentAttentionPool
 from graphnet.models.utils import track_geometry
 
 C_LIGHT_VACUUM = 0.299792458  # speed of light in vacuum, metres per ns
@@ -87,8 +87,8 @@ def _per_axis(value: Union[float, Sequence[float]], name: str) -> List[float]:
 class IntermediateTrack(LightningModule):
     """Track estimate from latent tokens and its per-node geometry.
 
-    (`AttentionPool`) readout and predicts track trajectory, appending the 
-    timing resdiual and radial distance to each node. 
+    (`LatentAttentionPool`) readout and predicts track trajectory,
+    appending the timing resdiual and radial distance to each node.
 
     Input normalizations are undone in `geometry` for computation.
     Positions and times are converted to metres and ns with
@@ -177,7 +177,7 @@ class IntermediateTrack(LightningModule):
             "position_offset", torch.tensor(offset), persistent=False
         )
 
-        self.pool = AttentionPool(latent_dim, pool_heads)
+        self.pool = LatentAttentionPool(latent_dim, pool_heads)
         self.head = nn.Sequential(
             nn.Linear(latent_dim, hidden),
             nn.GELU(approximate="tanh"),

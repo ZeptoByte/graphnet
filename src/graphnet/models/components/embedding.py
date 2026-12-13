@@ -348,7 +348,7 @@ class SensorEmbedding(LightningModule):
     (see arXiv:2006.10739). They come from `n_wavelengths` geometrically
     spaced wavelengths in `wavelength_range` (metres), converted to
     `w = 2 * pi * scale / lam`; time uses the same wavelengths divided by
-    the speed of light (relativistic muon in ice)`.
+    the set speed of light`.
     """
 
     def __init__(
