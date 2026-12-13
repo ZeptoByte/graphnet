@@ -3,6 +3,7 @@
 from typing import List, Tuple, Any, Union, Optional
 
 import torch
+import torch.nn.functional as F
 from torch import Tensor, LongTensor
 
 from torch_geometric.nn import knn_graph
@@ -324,3 +325,71 @@ def get_rw_landing_probs(
     # (Num nodes) x (K steps)
     rw_landing = torch.cat(rws, dim=0).transpose(0, 1)
     return rw_landing
+
+"""
+Notes: 
+Track computation utils are equivalents to functions
+in the existing extractors functions.
+"""
+
+def line_distance(points: Tensor, anchor: Tensor, direction: Tensor) -> Tensor:
+    """Perpendicular distance of each point to a line.
+
+    Args:
+        points: Points, `[N, 3]`.
+        anchor: A point on each point's line, `[N, 3]`.
+        direction: Each point's line direction (any length, any sign),
+            `[N, 3]`.
+
+    Returns:
+        Distances, `[N]` (smooth at zero).
+    """
+    return track_geometry(points, anchor, direction)[1]
+
+
+def track_geometry(
+    points: Tensor, anchor: Tensor, direction: Tensor
+) -> Tuple[Tensor, Tensor]:
+    """Along-track coordinate and perpendicular distance of each point.
+
+    Args:
+        points: Points, `[N, 3]`.
+        anchor: A point on each point's line, `[N, 3]`.
+        direction: Each point's line direction (any length), `[N, 3]`.
+
+    Returns:
+        `l = (points - anchor) . unit` (signed, along `direction`) and the
+        perpendicular distance `rho` (smooth at zero), both `[N]`.
+    """
+    unit = F.normalize(direction, dim=1)
+    rel = points - anchor
+    along = (rel * unit).sum(dim=1)
+    perp = rel - along[:, None] * unit
+    return along, torch.sqrt((perp * perp).sum(dim=1) + 1e-12)
+
+
+def closest_approach_time(
+    points: Tensor,
+    anchor: Tensor,
+    direction: Tensor,
+    t0: Tensor,
+    speed: float = 0.299792458,
+) -> Tensor:
+    """Time at which a track passes closest to each point.
+
+    The track passes `anchor` at time `t0` and moves along `direction` at
+    `speed`; it is closest to a point at `t = t0 + l / speed`, where `l` is
+    the point's along-track coordinate.
+
+    Args:
+        points: Positions in metres, `[N, 3]`.
+        anchor: A point on the track per point, `[N, 3]`.
+        direction: Direction of travel per point, `[N, 3]` (any length).
+        t0: Time at `anchor` per point in ns, `[N]`.
+        speed: Track speed in metres per ns (default: c).
+
+    Returns:
+        Times of closest approach in ns, `[N]`.
+    """
+    along, _ = track_geometry(points, anchor, direction)
+    return t0 + along / speed
