@@ -10,9 +10,9 @@ import torch.nn as nn
 from torch import Tensor
 
 class TrainingScheduler:
-    """Training-only parts of `MultTaskBundleRejection`.
+    """Training-only parts of `MultiTaskBundleRejection`.
 
-   `TrainingScheduler` holds what `MultTaskBundleRejection` (`mt_br.py`) 
+   `TrainingScheduler` holds what `MultiTaskBundleRejection` (`mt_br.py`) 
     training only components:
     1. Training Progress for Scheduling (Gates, etc.)
     2. Auxiliary latent groups and their task heads
