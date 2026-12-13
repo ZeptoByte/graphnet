@@ -1,6 +1,6 @@
 """Utility functions for `graphnet.models`."""
 
-from typing import List, Tuple, Any, Union, Optional
+from typing import List, Sequence, Tuple, Any, Union, Optional
 
 import torch
 import torch.nn.functional as F
@@ -393,3 +393,45 @@ def closest_approach_time(
     """
     along, _ = track_geometry(points, anchor, direction)
     return t0 + along / speed
+
+
+def resolve_task_selection(
+    selection: Sequence[Union[int, str]], task_labels: List[List[str]]
+) -> List[int]:
+    """Turn a selection of tasks into sorted task indices.
+
+    Args:
+        selection: Task indices and/or label names.
+        task_labels: For every task, the labels it is known by (its
+            prediction and target labels).
+
+    Raises:
+        ValueError: For an empty selection, an index out of range, a label
+            no task has, or a label shared by several tasks.
+    """
+    items = list(selection)
+    if len(items) == 0:
+        raise ValueError("Select at least one task.")
+    chosen = set()
+    for item in items:
+        if isinstance(item, str):
+            matches = [
+                i for i, labels in enumerate(task_labels) if item in labels
+            ]
+            if not matches:
+                raise ValueError(f"No task has the label {item!r}.")
+            if len(matches) > 1:
+                raise ValueError(
+                    f"The label {item!r} belongs to tasks {matches}; use "
+                    "the task index."
+                )
+            chosen.add(matches[0])
+        else:
+            index = int(item)
+            if not 0 <= index < len(task_labels):
+                raise ValueError(
+                    f"Task index {index} out of range "
+                    f"(0 to {len(task_labels) - 1})."
+                )
+            chosen.add(index)
+    return sorted(chosen)
