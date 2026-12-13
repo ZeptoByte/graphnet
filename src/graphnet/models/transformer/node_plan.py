@@ -69,7 +69,14 @@ def _pairwise_distances(a: Tensor, b: Tensor) -> Tensor:
 
 
 def low_rank_gate(dim: int, rank: int) -> nn.Sequential:
-    """Low-rank projection for a sigmoid output gate."""
+    """Low-rank projection for a sigmoid output gate.
+    
+    The attention output is multiplied elementwise by `sigmoid` of this
+    projection of the (normalised) query input, before the output
+    projection (see arXiv:2505.06708); the projection is low rank to keep
+    the gate cheap (see arXiv:2510.26692).
+    
+    """
     return nn.Sequential(
         nn.Linear(dim, rank, bias=False), nn.Linear(rank, dim)
     )
@@ -202,7 +209,8 @@ class NodePlan(NamedTuple):
 class SparseNodeAttention(LightningModule):
     """Sparse attention among the nodes (pre-norm, residual).
 
-    Every node attends to its neighbours of a `NodePlan` (with a
+    Every node attends to its neighbours of a `NodePlan`. (Similar to DYNEDGE, 
+    transformer implementation in arXiv:2012.09164 with a
     relative-geometry bias on the scores and an offset term on the values,
     see arXiv:1803.02155). Queries come from the node; `num_heads` query
     heads share `kv_heads` key/value heads.
@@ -296,10 +304,9 @@ class SparseNodeAttention(LightningModule):
 class FusedWriteBack(LightningModule):
     """Nodes attend to their event's latents and their neighbours at once.
 
-    The write-back of a latent model (e.g. the second half of an induced
-    set attention block, see arXiv:1810.00825): every node attends, in one
-    softmax, to its event's latent tokens and (optionally) to its
-    neighbours of a `NodePlan`, so global and sparse context are normalised
+    The write-back of a latent model (see arXiv:1810.00825, arXiv:2607.20214): 
+    every node attends, in one softmax, to its event's latent tokens and (optionally)
+    to its neighbours of a `NodePlan`, so global and sparse context are normalised
     against each other. Neighbour scores get a per-head relative-geometry
     bias. Followed by an optional low-rank
     sigmoid output gate, a residual connection, an optional node MLP and a

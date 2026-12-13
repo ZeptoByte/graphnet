@@ -940,6 +940,8 @@ def _unfold_heads(
 
 class LatentCrossAttention(LightningModule):
     """Latent tokens (width D) read pulse keys/values (width P).
+    
+    Perceiver-Style (arXiv:2103.03206) cross-attention with learned latents
 
     Like `nn.MultiheadAttention` cross-attention (see arXiv:1706.03762),
     with learned latents as queries (see arXiv:1810.00825), grouped-query
