@@ -28,7 +28,7 @@ from graphnet.deployment.deployment_module import (
 )
 from graphnet.data.extractors.icecube import I3FeatureExtractor
 from graphnet.models import Model
-from graphnet.models.auxiliary_model import resolve_task_selection
+from graphnet.models.utils import resolve_task_selection
 from graphnet.models.task.classification import MulticlassClassificationTask
 from graphnet.utilities.imports import has_icecube_package
 
