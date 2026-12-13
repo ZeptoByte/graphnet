@@ -7,8 +7,8 @@ DOM summaries. The edges are built on the fly, per event:
 * `PaddedLayout`: how the flat nodes map onto padded per-event slots
   (`[N, C]` <-> `[B, S, C]`), built once per batch with `from_batch`.
 * `NeighbourPlanner`: every node's neighbours, its `k` nearest nodes in
-  space-time (style similar to chooses graphs in DYNEDGE model), 
-  and their offsets.
+  space-time (a k-nearest-neighbour graph, as in `DynEdge`), and their
+  offsets.
 * `SparseNodeAttention`: a pre-norm attention layer in which every node
   attends to its neighbours (relative-geometry bias, see
   arXiv:1803.02155), followed by a residual MLP.
@@ -209,10 +209,10 @@ class NodePlan(NamedTuple):
 class SparseNodeAttention(LightningModule):
     """Sparse attention among the nodes (pre-norm, residual).
 
-    Every node attends to its neighbours of a `NodePlan`. (Similar to DYNEDGE, 
-    transformer implementation in arXiv:2012.09164 with a
-    relative-geometry bias on the scores and an offset term on the values,
-    see arXiv:1803.02155). Queries come from the node; `num_heads` query
+    Every node attends to its neighbours of a `NodePlan`, as in the Point
+    Transformer (see arXiv:2012.09164) and similar to `DynEdge`, with a
+    relative-geometry bias on the scores and an offset term on the values
+    (see arXiv:1803.02155). Queries come from the node; `num_heads` query
     heads share `kv_heads` key/value heads.
     Followed by an optional low-rank sigmoid output gate and a residual MLP
     (`make_mlp`).

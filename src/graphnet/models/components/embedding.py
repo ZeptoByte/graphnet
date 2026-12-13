@@ -59,7 +59,7 @@ class LinearNodeEncoder(LightningModule):
 class SinusoidalPosEmb(LightningModule):
     """Sinusoidal positional embeddings module.
 
-    This module is from the kaggle competition 2nd place solution (see
+    This module is from the Kaggle competition 2nd place solution (see
     arXiv:2310.15674): It performs what is called Fourier encoding or
     it's used in the Attention is all you need arXiv:1706.03762. It can
     be seen as a soft digitization of the input data
@@ -342,13 +342,13 @@ class SensorEmbedding(LightningModule):
 
     Appends fixed Fourier features `sin(w c)`, `cos(w c)` of the space and
     time columns before a two-layer MLP and a `LayerNorm`, following the
-    kaggle competition 2nd place solution (see arXiv:2310.15674) and the
+    Kaggle competition 2nd place solution (see arXiv:2310.15674) and the
     positional encoding of arXiv:1706.03762. The frequencies are not learned,
     given prior work shows training with fixed frequencies is effective 
     (see arXiv:2006.10739). They come from `n_wavelengths` geometrically
     spaced wavelengths in `wavelength_range` (metres), converted to
     `w = 2 * pi * scale / lam`; time uses the same wavelengths divided by
-    the set speed of light`.
+    the set speed of light.
     """
 
     def __init__(
@@ -378,7 +378,7 @@ class SensorEmbedding(LightningModule):
             space_scale: Metres per normalised unit of a space column. The
                 default is the standard graphnet scale (x/500 m).
             time_scale: Nanoseconds per normalised unit of the time column.
-                default is the standard graphnet scale (t/3e4 ns).
+                The default is the standard graphnet scale (t/3e4 ns).
             speed_of_light: Metres per nanosecond, relating the time ladder
                 to the space ladder (about 0.22 in ice, ~0.3 Muon Speed).
         """

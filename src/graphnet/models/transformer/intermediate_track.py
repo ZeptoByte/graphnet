@@ -6,7 +6,7 @@ radial distances to a track for muon bundle rejection.
 As an intermediate step in a model, a small head estimates a track (direction,
 vertex position, vertex time) from a set of latent tokens. Every node
 (sensor) has additional information appended to it: 
-1. Its distance to the track's closest approach point (radial distance)
+1. Its perpendicular distance to the track line (radial distance)
 2. Timing Residual (First Hit Time against the expected arrival of
 direct Cherenkov light from a muon infinite track prior). 
 
@@ -87,8 +87,8 @@ def _per_axis(value: Union[float, Sequence[float]], name: str) -> List[float]:
 class IntermediateTrack(LightningModule):
     """Track estimate from latent tokens and its per-node geometry.
 
-    (`LatentAttentionPool`) readout and predicts track trajectory,
-    appending the timing resdiual and radial distance to each node.
+    Pools the latents (`LatentAttentionPool`), predicts a track and
+    appends the timing residual and radial distance to each node.
 
     Input normalizations are undone in `geometry` for computation.
     Positions and times are converted to metres and ns with

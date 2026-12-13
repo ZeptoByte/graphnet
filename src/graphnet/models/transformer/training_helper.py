@@ -14,12 +14,12 @@ from graphnet.models.transformer.latent_readout import ReadoutHead
 class TrainingScheduler:
     """Training-only parts of `MultiTaskBundleRejection`.
 
-   `TrainingScheduler` holds what `MultiTaskBundleRejection` (`mt_br.py`) 
-    training only components:
-    1. Training Progress for Scheduling (Gates, etc.)
+    `TrainingScheduler` holds the training-only components of
+    `MultiTaskBundleRejection` (`mt_br.py`):
+    1. Training progress for scheduling (gates, etc.)
     2. Auxiliary latent groups and their task heads
-    3. Outputs collected for the training only model components (`AuxiliaryLatentModel`). 
-        -> Auxiliary/Intermediate Output
+    3. Outputs collected for the training-only model components
+       (`AuxiliaryLatentModel`): auxiliary and intermediate outputs
 
     The forward pass calls the hooks below; each returns its input
     unchanged (or `None`) once the gates are open.

@@ -54,14 +54,14 @@ def _per_axis(value: Union[float, List[float]], name: str) -> List[float]:
 class MultiTaskBundleRejection(TrainingScheduler, GNN):
     """Multitask latent transformer with sparse node attention.
 
-    Perceiver-Style (arXiv:2103.03206) latent transformer with local attention among 
+    Perceiver-style (arXiv:2103.03206) latent transformer with local attention among 
     the nodes and attention between the nodes and the latents. 
 
     The training scheduler schedules the auxiliary tasks and the intermediate
     track trajectory, as well as the cross-task attention between the tasks. 
     More details are in the TrainingScheduler module docstring.
 
-    Node features can be emidded using a fixed Fourier ladder of sinusoidal 
+    Node features are embedded using a fixed Fourier ladder of sinusoidal 
     wavelengths, with a small MLP to map them to the pulse width. Additional
     details in the SensorEmbedding module docstring.
     
@@ -72,9 +72,9 @@ class MultiTaskBundleRejection(TrainingScheduler, GNN):
 
     In addition to the task latents, there are shared and auxiliary latents. 
     The shared latents are owned by no task and read by every task head. The auxiliary
-    latents are eventaully connected to the main tasks. Optionally, the task heads can
+    latents are eventually connected to the main tasks. Optionally, the task heads can
     even read all latents, with a cross-task gate that fades in between epochs `cross_task_start`
-    adn `cross_task_start + cross_task_epochs`.
+    and `cross_task_start + cross_task_epochs`.
     """
 
     def __init__(

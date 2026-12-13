@@ -940,10 +940,9 @@ def _unfold_heads(
 
 class LatentCrossAttention(LightningModule):
     """Latent tokens (width D) read pulse keys/values (width P).
-    
-    Perceiver-Style (arXiv:2103.03206) cross-attention with learned latents
 
-    Like `nn.MultiheadAttention` cross-attention (see arXiv:1706.03762),
+    Perceiver-style cross-attention (see arXiv:2103.03206), like
+    `nn.MultiheadAttention` cross-attention (see arXiv:1706.03762),
     with learned latents as queries (see arXiv:1810.00825), grouped-query
     heads, a pre-norm residual and a learned null key/value slot that lets
     a latent attend to nothing (see arXiv:2309.17453).
@@ -1074,7 +1073,7 @@ class LatentAttentionPool(LightningModule):
 
     Optional per-token weights in `[0, 1]` fade tokens in (`0` removes a token exactly).
     -> Intended to support task schedules which isolate specific latents to single tasks,
-    including both g (auxuliary gate) and h (cross-task gate) in `MultiTaskBundleRejection`.
+    including both g (auxiliary gate) and h (cross-task gate) in `MultiTaskBundleRejection`.
     """
 
     def __init__(self, dim: int, num_heads: int) -> None:
