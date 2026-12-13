@@ -1,5 +1,6 @@
 """Attention and transformer blocks used in graphnet models."""
 
+import math
 from typing import Optional, Tuple, Union
 
 import torch
@@ -51,6 +52,7 @@ class Mlp(LightningModule):
         out_features: Optional[int] = None,
         activation: nn.Module = nn.GELU,
         dropout_prob: float = 0.0,
+        hidden_dropout_prob: float = 0.0,
     ):
         """Construct `Mlp`.
 
@@ -61,7 +63,9 @@ class Mlp(LightningModule):
             out_features: Number of output features. Defaults to None.
                 If None, it is set to the value of `in_features`.
             activation: Activation layer. Defaults to `nn.GELU`.
-            dropout_prob: Dropout probability. Defaults to 0.0.
+            dropout_prob: Dropout probability on the output. Defaults to 0.0.
+            hidden_dropout_prob: Dropout probability on the hidden layer,
+                after the activation. Defaults to 0.0.
         """
         super().__init__()
         if in_features <= 0:
@@ -73,6 +77,11 @@ class Mlp(LightningModule):
         hidden_features = hidden_features or in_features
         self.input_projection = nn.Linear(in_features, hidden_features)
         self.activation = activation()
+        self.hidden_dropout = (
+            nn.Dropout(hidden_dropout_prob)
+            if hidden_dropout_prob > 0.0
+            else nn.Identity()
+        )
         self.output_projection = nn.Linear(hidden_features, out_features)
         self.dropout = nn.Dropout(dropout_prob)
 
@@ -80,6 +89,7 @@ class Mlp(LightningModule):
         """Forward pass."""
         x = self.input_projection(x)
         x = self.activation(x)
+        x = self.hidden_dropout(x)
         x = self.output_projection(x)
         x = self.dropout(x)
         return x
@@ -99,6 +109,7 @@ class SwiGLUMlp(LightningModule):
         hidden_features: int,
         out_features: Optional[int] = None,
         dropout_prob: float = 0.0,
+        hidden_dropout_prob: float = 0.0,
     ):
         """Construct `SwiGLUMlp`.
 
@@ -109,6 +120,8 @@ class SwiGLUMlp(LightningModule):
             out_features: Number of output features. Defaults to
                 `in_features`.
             dropout_prob: Dropout probability on the output.
+            hidden_dropout_prob: Dropout probability on the gated hidden
+                layer. Defaults to 0.0.
         """
         super().__init__()
         if in_features <= 0 or hidden_features <= 0:
@@ -118,14 +131,19 @@ class SwiGLUMlp(LightningModule):
             )
         out_features = out_features or in_features
         self.input_projection = nn.Linear(in_features, 2 * hidden_features)
+        self.hidden_dropout = (
+            nn.Dropout(hidden_dropout_prob)
+            if hidden_dropout_prob > 0.0
+            else nn.Identity()
+        )
         self.output_projection = nn.Linear(hidden_features, out_features)
         self.dropout = nn.Dropout(dropout_prob)
 
     def forward(self, x: Tensor) -> Tensor:
         """Forward pass."""
         gate, value = self.input_projection(x).chunk(2, dim=-1)
-        x = self.output_projection(nn.functional.silu(gate) * value)
-        return self.dropout(x)
+        hidden = self.hidden_dropout(nn.functional.silu(gate) * value)
+        return self.dropout(self.output_projection(hidden))
 
 
 MLP_TYPES = ("gelu", "swiglu")
@@ -137,6 +155,7 @@ def make_mlp(
     mlp_type: str,
     activation: nn.Module,
     dropout: float,
+    hidden_dropout: float = 0.0,
 ) -> LightningModule:
     """Feed-forward network of a transformer block.
 
@@ -144,6 +163,7 @@ def make_mlp(
     "swiglu": `SwiGLUMlp` with hidden width `2/3 * mlp_ratio * input_dim`
     (rounded up to a multiple of 8), so that it has about the same number
     of parameters and FLOPs as the "gelu" network (`activation` unused).
+    `dropout` acts on the output, `hidden_dropout` on the hidden layer.
     """
     if mlp_type not in MLP_TYPES:
         raise ValueError(
@@ -152,12 +172,18 @@ def make_mlp(
     if mlp_type == "swiglu":
         hidden = int(2 * input_dim * mlp_ratio / 3)
         hidden = 8 * ((hidden + 7) // 8)
-        return SwiGLUMlp(input_dim, hidden, dropout_prob=dropout)
+        return SwiGLUMlp(
+            input_dim,
+            hidden,
+            dropout_prob=dropout,
+            hidden_dropout_prob=hidden_dropout,
+        )
     return Mlp(
         in_features=input_dim,
         hidden_features=int(input_dim * mlp_ratio),
         activation=activation,
         dropout_prob=dropout,
+        hidden_dropout_prob=hidden_dropout,
     )
 
 
@@ -611,6 +637,8 @@ class Block(LightningModule):
         norm_layer: nn.Module = nn.LayerNorm,
         qk_norm: bool = False,
         mlp_type: str = "gelu",
+        proj_drop: float = 0.0,
+        mlp_hidden_drop: float = 0.0,
     ):
         """Construct 'Block'.
 
@@ -636,6 +664,13 @@ class Block(LightningModule):
             mlp_type: Feed-forward network, "gelu" (`Mlp`, default) or
                 "swiglu" (`SwiGLUMlp` at about the same size, see
                 `make_mlp`).
+            proj_drop: Dropout probability on the attention output, before
+                the residual connection. Defaults to 0.0.
+            mlp_hidden_drop: Dropout probability on the hidden layer of the
+                `Mlp`. Defaults to 0.0. With `attn_drop`, `proj_drop`,
+                `mlp_hidden_drop` and `dropout` all equal to `p`, the block
+                has the dropout of a pre-norm `nn.TransformerEncoderLayer`
+                with `dropout=p`.
         """
         super().__init__()
         self.norm1 = norm_layer(input_dim)
@@ -647,12 +682,20 @@ class Block(LightningModule):
             self.attn = nn.MultiheadAttention(
                 input_dim, num_heads, dropout=attn_drop, batch_first=True
             )
+        self.proj_drop = (
+            nn.Dropout(proj_drop) if proj_drop > 0.0 else nn.Identity()
+        )
         self.drop_path = (
             DropPath(drop_path) if drop_path > 0.0 else nn.Identity()
         )
         self.norm2 = norm_layer(input_dim)
         self.mlp = make_mlp(
-            input_dim, mlp_ratio, mlp_type, activation, dropout
+            input_dim,
+            mlp_ratio,
+            mlp_type,
+            activation,
+            dropout,
+            hidden_dropout=mlp_hidden_drop,
         )
 
         if init_values is not None:
@@ -675,28 +718,387 @@ class Block(LightningModule):
         if self.gamma_1 is None:
             xn = self.norm1(x)
             x = x + self.drop_path(
-                self.attn(
-                    xn,
-                    xn,
-                    xn,
-                    attn_mask=attn_mask,
-                    key_padding_mask=key_padding_mask,
-                    need_weights=False,
-                )[0]
+                self.proj_drop(
+                    self.attn(
+                        xn,
+                        xn,
+                        xn,
+                        attn_mask=attn_mask,
+                        key_padding_mask=key_padding_mask,
+                        need_weights=False,
+                    )[0]
+                )
             )
             x = x + self.drop_path(self.mlp(self.norm2(x)))
         else:
             xn = self.norm1(x)
             x = x + self.drop_path(
                 self.gamma_1
-                * self.attn(
-                    xn,
-                    xn,
-                    xn,
-                    attn_mask=attn_mask,
-                    key_padding_mask=key_padding_mask,
-                    need_weights=False,
-                )[0]
+                * self.proj_drop(
+                    self.attn(
+                        xn,
+                        xn,
+                        xn,
+                        attn_mask=attn_mask,
+                        key_padding_mask=key_padding_mask,
+                        need_weights=False,
+                    )[0]
+                )
             )
             x = x + self.drop_path(self.gamma_2 * self.mlp(self.norm2(x)))
         return x
+
+
+class LatentAnchorBias(LightningModule):
+    """Attention bias between learned queries and points in space-time.
+
+    For attention between `Q` (Latents) and `S` (Sensors). Positions are 
+    centred per event and expressed in metres and nanoseconds. 
+    Each query has an anchor `a` (space in units of `axis_scale` metres, 
+    time in units of `axis_scale / speed` ns, i.e. in light-travel distance), 
+    learned likethe query anchors of Anchor DETR (see arXiv:2109.07107). With
+    `v = speed * exp(log_speed)`, a propagation speed (e.g. muon velocity
+    in the medium) times a learned correction:
+
+        d = sqrt(|x - a_xyz|^2 + 1),   r = v * (t - a_t) - d
+
+    Head `h` of bias `i` adds `w[i] . (log1p(d / L), asinh(r / L),
+    |asinh(r / L)|)` to the attention scores, `L = length_scale`, as an
+    additive geometric bias in the manner of relative position attention
+    (see arXiv:1803.02155). The light-cone residual is related to the
+    signed space-time interval of the IceMix solution (see
+    arXiv:2310.15674, `SpacetimeEncoder`), but `d` and `r` are kept apart
+    and the pairs are query-point rather than point-point.
+
+    Optionally the anchors follow the queries' state: `base +
+    anchor_shift(state)`, with the shift bounded by `max_shift` anchor
+    units. The weights start small and random, the shift at zero.
+    """
+
+    def __init__(
+        self,
+        n_queries: int,
+        num_heads: int,
+        query_dim: int,
+        *,
+        axis_scale: float,
+        time_scale: float,
+        speed: float,
+        length_scale: float,
+        n_biases: int = 1,
+        max_shift: float = 1.0,
+        weight_std: float = 0.02,
+    ) -> None:
+        """Construct `LatentAnchorBias`.
+
+        Args:
+            n_queries: Number of queries `Q`, each with its own anchor.
+            num_heads: Attention heads `H`; each gets its own weights.
+            query_dim: Width of the query states read by `anchor_shift`.
+            axis_scale: Metres per input position unit; also the anchors'
+                unit of space.
+            time_scale: Nanoseconds per input time unit.
+            speed: Propagation speed in metres per nanosecond (e.g. about
+                0.3 for muon in ice); sets the anchors' unit of time.
+            length_scale: Length `L` in metres of the feature transforms.
+            n_biases: Number of separately weighted biases (one per
+                attention that uses the features).
+            max_shift: Bound of the anchor shift, in anchor units.
+            weight_std: Standard deviation of the initial weights.
+        """
+        super().__init__()
+        if min(axis_scale, time_scale, speed, length_scale) <= 0:
+            raise ValueError("Scales, speed and length must be positive.")
+        if n_queries < 1 or num_heads < 1 or n_biases < 1:
+            raise ValueError("Need at least one query, head and bias.")
+        self.speed = float(speed)
+        self.length_scale = float(length_scale)
+        self.max_shift = float(max_shift)
+        self.anchors = nn.Parameter(0.5 * torch.randn(n_queries, 4))
+        self.log_speed = nn.Parameter(torch.zeros(()))  # correction to speed
+        self.weights = nn.Parameter(
+            weight_std * torch.randn(n_biases, 3, num_heads)
+        )
+        # Anchor shift from the query state. The output layer starts at
+        # zero, so the anchors start state-independent.
+        self.shift_norm = nn.LayerNorm(query_dim)
+        self.shift_proj = nn.Linear(query_dim, 4)
+        nn.init.zeros_(self.shift_proj.weight)
+        nn.init.zeros_(self.shift_proj.bias)
+        # Input units -> (m, m, m, ns); anchor units -> (m, m, m, ns).
+        self.register_buffer(
+            "unit",
+            torch.tensor([axis_scale] * 3 + [time_scale]),
+            persistent=False,
+        )
+        self.register_buffer(
+            "anchor_unit",
+            torch.tensor([axis_scale] * 3 + [axis_scale / speed]),
+            persistent=False,
+        )
+
+    def anchor_shift(self, states: Tensor) -> Tensor:
+        """Anchor shift `[B, Q, 4]` in anchor units, bounded by `max_shift`.
+
+        Args:
+            states: Query states, `[B, Q, query_dim]`, ordered like the
+                anchors.
+        """
+        shift = self.shift_proj(self.shift_norm(states))
+        return self.max_shift * torch.tanh(shift)
+
+    def centred(self, pos: Tensor, valid: Optional[Tensor]) -> Tensor:
+        """Event-centred coordinates `[B, S, 4]` in (m, m, m, ns).
+
+        Args:
+            pos: Point coordinates (x, y, z, t) in input units, `[B, S, 4]`,
+                zero in padding slots.
+            valid: Boolean `[B, S]` mask of real points, or `None`.
+        """
+        pos = pos.float() * self.unit
+        if valid is None:
+            return pos - pos.mean(1, keepdim=True)
+        weight = valid.unsqueeze(-1).to(pos.dtype)
+        count = weight.sum(1, keepdim=True).clamp_min(1.0)
+        centre = (pos * weight).sum(1, keepdim=True) / count
+        return (pos - centre) * weight  # zero on padding
+
+    def features(self, rel: Tensor, shift: Optional[Tensor] = None) -> Tensor:
+        """Geometric features `[B, Q, S, 3]` of centred positions.
+
+        Args:
+            rel: Output of `centred`, `[B, S, 4]`.
+            shift: Optional anchor shift in anchor units, `[B, Q, 4]`.
+        """
+        anchors = self.anchors.float()[None]  # [1, Q, 4]
+        if shift is not None:
+            anchors = anchors + shift.float()
+        anchors = anchors * self.anchor_unit
+        delta = rel.unsqueeze(1) - anchors.unsqueeze(2)  # [B, Q, S, 4]
+        # +1 m^2 keeps the gradient of the distance finite at the anchor.
+        dist = delta[..., :3].pow(2).sum(-1).add(1.0).sqrt()
+        speed = self.speed * self.log_speed.exp()
+        resid = torch.asinh((delta[..., 3] * speed - dist) / self.length_scale)
+        return torch.stack(
+            [torch.log1p(dist / self.length_scale), resid, resid.abs()],
+            dim=-1,
+        )
+
+    def bias(
+        self,
+        phi: Tensor,
+        index: int = 0,
+        padding_mask: Optional[Tensor] = None,
+        transpose: bool = False,
+    ) -> Tensor:
+        """Per-head attention bias from `features`.
+
+        Args:
+            phi: Output of `features`, `[B, Q, S, 3]`.
+            index: Which of the `n_biases` weight sets to use.
+            padding_mask: Optional boolean `[B, S]`, True for padding
+                points; their bias is `-inf` (only when the points are the
+                keys, `transpose=False`).
+            transpose: False: queries attend to points, `[B, H, Q, S]`.
+                True: points attend to queries, `[B, H, S, Q]`.
+
+        Returns:
+            The additive bias, ready for `scaled_dot_product_attention`.
+        """
+        if transpose:
+            return torch.einsum("bqsf,fh->bhsq", phi, self.weights[index])
+        bias = torch.einsum("bqsf,fh->bhqs", phi, self.weights[index])
+        if padding_mask is not None:
+            bias = bias.masked_fill(
+                padding_mask[:, None, None, :], float("-inf")
+            )
+        return bias
+
+
+def _fold_heads(q: Tensor, kv_heads: int, group: int, head_dim: int) -> Tensor:
+    """`[B, Nq, kvh*grp*dh]` -> `[B, kvh, grp*Nq, dh]` (grouped-query fold).
+
+    The query heads that share a key/value head are stacked along the query
+    axis, so plain attention serves all of them without copying keys or
+    values. Faster than `scaled_dot_product_attention(enable_gqa=True)`
+    (torch 2.7), which falls back to a slower kernel with an attention mask
+    (measured 3-20x on GPU, 2-4x on CPU, at the model's sizes).
+    """
+    n_b, n_q, _ = q.shape
+    q = q.view(n_b, n_q, kv_heads, group, head_dim).permute(0, 2, 3, 1, 4)
+    return q.reshape(n_b, kv_heads, group * n_q, head_dim)
+
+
+def _unfold_heads(
+    attn: Tensor, n_q: int, kv_heads: int, group: int, head_dim: int
+) -> Tensor:
+    """Inverse of `_fold_heads`: `[B, kvh, grp*Nq, dh]` -> `[B, Nq, P]`."""
+    n_b = attn.shape[0]
+    attn = attn.view(n_b, kv_heads, group, n_q, head_dim)
+    return attn.permute(0, 3, 1, 2, 4).reshape(n_b, n_q, -1)
+
+
+class LatentCrossAttention(LightningModule):
+    """Latent tokens (width D) read pulse keys/values (width P).
+
+    Like `nn.MultiheadAttention` cross-attention (see arXiv:1706.03762),
+    with learned latents as queries (see arXiv:1810.00825), grouped-query
+    heads, a pre-norm residual and a learned null key/value slot that lets
+    a latent attend to nothing (see arXiv:2309.17453).
+
+    Owns the pulse K/V projection (`kv_heads` heads). Queries are projected
+    `D -> P` and split into `num_heads` heads that share the K/V heads; the
+    result is projected back to `D` and added to the latents. Every event
+    is assumed to have at least one pulse.
+    """
+
+    def __init__(
+        self,
+        latent_dim: int,
+        pulse_dim: int,
+        num_heads: int,
+        kv_heads: int,
+        dropout: float,
+    ) -> None:
+        """Construct `LatentCrossAttention`."""
+        super().__init__()
+        self.kv_heads = kv_heads
+        self.group = num_heads // kv_heads
+        self.head_dim = pulse_dim // num_heads
+        self.kv_dim = kv_heads * self.head_dim
+        self.dropout = dropout
+
+        self.norm_q = nn.LayerNorm(latent_dim)
+        self.q_proj = nn.Linear(latent_dim, pulse_dim)
+        self.out_proj = nn.Linear(pulse_dim, latent_dim)
+        self.drop = nn.Dropout(dropout)
+        self.kv_proj = nn.Linear(pulse_dim, 2 * self.kv_dim)
+        self.null_kv = nn.Parameter(torch.empty(2 * self.kv_dim))
+        nn.init.normal_(self.null_kv, std=0.02)
+
+    def kv(
+        self,
+        points: Tensor,
+        n_events: int,
+        length: int,
+        slot_index: Optional[Tensor] = None,
+    ) -> Tuple[Tensor, Tensor]:
+        """Project points to padded keys/values `[B, kvh, L, dh]`.
+
+        Slot 0 of every event holds the learned null key/value; the points
+        fill the following slots, padding slots also hold the null slot
+        (mask them in `read`).
+
+        Args:
+            points: Point features of all events, `[N, P]`, events
+                contiguous.
+            n_events: Number of events `B`.
+            length: Key slots per event `L`, including the null slot.
+            slot_index: Row of every point in the `[B * L]` slots, or
+                `None` if every event has `L - 1` points (a reshape then
+                suffices).
+        """
+        kv = self.kv_proj(points)  # [N, 2 * kv_dim]
+        null = self.null_kv.to(kv.dtype)
+        if slot_index is None:
+            kv = kv.view(n_events, length - 1, 2 * self.kv_dim)
+            dense = torch.cat([null.expand(n_events, 1, -1), kv], dim=1)
+        else:
+            dense = null.expand(n_events * length, -1).clone(
+                memory_format=torch.contiguous_format
+            )
+            dense.index_copy_(0, slot_index, kv)
+        dense = dense.view(n_events, length, 2, self.kv_heads, self.head_dim)
+        dense = dense.permute(2, 0, 3, 1, 4)  # [2, B, kvh, L, dh]
+        return dense[0], dense[1]
+
+    def read(
+        self,
+        latents: Tensor,
+        k: Tensor,
+        v: Tensor,
+        mask: Optional[Tensor],
+        n_events: int,
+        bias: Optional[Tensor] = None,
+    ) -> Tensor:
+        """Cross-attend latents to the pulses.
+
+        Args:
+            latents: Learned latents shared by all events, `[Q, D]`, or
+                per-event latents `[B, Q, D]`.
+            k: Keys, `[B, kv_heads, L, head_dim]`.
+            v: Values, `[B, kv_heads, L, head_dim]`.
+            mask: Boolean key mask `[B, L]` (True = attend), or `None`.
+            n_events: Number of events `B`.
+            bias: Optional additive per-head bias `[B, H, Q, L]` that already
+                contains `-inf` for padded keys (replaces `mask`).
+
+        Returns:
+            Updated latents, `[B, Q, D]`.
+        """
+        kvh, grp, dh = self.kv_heads, self.group, self.head_dim
+        shared = latents.dim() == 2
+        q = self.q_proj(self.norm_q(latents)) # pre-norm: LayerNorm only feeds the query projection
+        n_q = q.shape[-2]
+        if shared:  # event-independent: fold once, broadcast over events
+            q = _fold_heads(q.unsqueeze(0), kvh, grp, dh)
+            q = q.expand(n_events, -1, -1, -1)
+        else:
+            q = _fold_heads(q, kvh, grp, dh)
+
+        attn_mask: Optional[Tensor] = None
+        if bias is not None:
+            attn_mask = bias.to(q.dtype).reshape(n_events, kvh, grp * n_q, -1)
+        elif mask is not None:
+            attn_mask = mask[:, None, None, :]
+        attn = scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            attn_mask=attn_mask,
+            dropout_p=self.dropout if self.training else 0.0,
+        )
+        out = self.drop(self.out_proj(_unfold_heads(attn, n_q, kvh, grp, dh)))
+        return (latents.unsqueeze(0) if shared else latents) + out # residual
+
+
+class AttentionPool(LightningModule):
+    """Pool a set of tokens `[B, M, D]` into `[B, D]` with learned weights.
+
+    The `D` channels are split into `num_heads` heads; each head scores
+    every token against a learned query (after a `LayerNorm`) and averages
+    the tokens with the softmax of the scores. The query starts at zero, so
+    the pool starts as exact mean pooling. 
+
+    Optional per-token weights in `[0, 1]` fade tokens in (`0` removes a token exactly).
+    -> Intended to support task schedules which isolate specific latents to single tasks,
+    including both g (auxuliary gate) and h (cross-task gate) in `MultiTaskBundleRejection`.
+    """
+
+    def __init__(self, dim: int, num_heads: int) -> None:
+        """Construct `AttentionPool`.
+
+        Args:
+            dim: Token width `D`.
+            num_heads: Number of heads (must divide `D`).
+        """
+        super().__init__()
+        if num_heads < 1 or dim % num_heads != 0:
+            raise ValueError("`num_heads` must divide `dim`.")
+        self.num_heads = num_heads
+        self.head_dim = dim // num_heads
+        self.norm = nn.LayerNorm(dim)
+        self.query = nn.Parameter(torch.zeros(dim))
+
+    def forward(self, z: Tensor, weights: Optional[Tensor] = None) -> Tensor:
+        """Pool `z` `[B, M, D]` into `[B, D]` (optional weights `[M]`)."""
+        n_b, n_m, dim = z.shape
+        heads, head_dim = self.num_heads, self.head_dim
+        keys = self.norm(z).view(n_b, n_m, heads, head_dim)
+        query = self.query.view(1, 1, heads, head_dim).to(keys.dtype)
+        scores = (keys * query).sum(-1) / math.sqrt(head_dim)  # [B, M, H]
+        if weights is not None:  # log(0) = -inf removes a token exactly
+            scores = scores + torch.log(weights.to(scores.dtype))[:, None]
+        attn = scores.softmax(dim=1).unsqueeze(-1)
+        pooled = (z.reshape(n_b, n_m, heads, head_dim) * attn).sum(1)
+        return pooled.reshape(n_b, dim)
