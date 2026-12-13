@@ -145,9 +145,22 @@ class TrainingScheduler:
             self._progress_py = float(self.training_progress)
         return self._progress_py
 
-    def _load_from_state_dict(self, *args: Any, **kwargs: Any) -> None:
-        """Load parameters and buffers, then refresh the host progress."""
-        super()._load_from_state_dict(*args, **kwargs)  # type: ignore
+    def _load_from_state_dict(
+        self, state_dict: dict, prefix: str, *args: Any, **kwargs: Any
+    ) -> None:
+        """Load parameters and buffers, then refresh the host progress.
+
+        Inference weights are saved without the auxiliary heads (see
+        `drop_auxiliary_heads`). If they hold none, the heads are dropped
+        first, so the weights load into a model built from its config.
+        """
+        if self.aux_heads is not None and not any(
+            key.startswith(prefix + "aux_heads.") for key in state_dict
+        ):
+            self.drop_auxiliary_heads()
+        super()._load_from_state_dict(  # type: ignore
+            state_dict, prefix, *args, **kwargs
+        )
         self._progress_py = None
 
     @property
