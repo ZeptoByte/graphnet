@@ -26,7 +26,10 @@ class I3FastExtractor(I3Extractor):
         #exclude_saturation: bool = False,
         #exclude_calibration_errata: bool = False,
         charge_windows: tuple = (5, 10, 25, 50, 100, 250, 500, 1000),
-        percentiles: np.ndarray = np.asarray([1, 10, 25, 50, 75, 90, 95]),
+        percentiles: np.ndarray = np.asarray([]),
+        first_pulse_min_charges: tuple = (0.15, 0.2, 0.25, 0.3, 0.35, 0.4),
+        inference_first_pulse_min_charge: float = 0.0,
+        qtot_windows: tuple = (500, 750, 1000),
         saturation_exclusions: bool = False,
         errata_exclusions: bool = False,
         percentile_time_cap: float = 1000.0,
@@ -42,6 +45,17 @@ class I3FastExtractor(I3Extractor):
             percentile_time_cap: Time window [ns] after the first pulse
                 within which the `time_after_<p>` charge percentiles are
                 computed.
+            percentiles: Charge percentiles for the `time_after_<p>` features.
+                Empty (default) disables them; pass e.g.
+                `np.asarray([1, 10, 25, 50, 75, 90, 95])` to include them.
+            first_pulse_min_charges: Minimum charges [PE] for the first pulse
+                time (training data). Each adds a `dom_time_<100*q>` feature,
+                e.g. 0.15 -> `dom_time_15`.
+            inference_first_pulse_min_charge: Single minimum charge [PE] used
+                for `dom_time_<100*q>` when `training_data` is False.
+            qtot_windows: Time windows [ns] after the first pulse for the
+                `dom_qtot_within_<w>` / `dom_qtot_within_<w>_no_sat` features
+                (pulses later than `w` are excluded).
         """
         # Member variable(s)
         self._pulsemap = pulsemap
@@ -53,6 +67,14 @@ class I3FastExtractor(I3Extractor):
         # Must match the `charge_after_<w>` / `time_after_<p>` output keys
         self._charge_windows = charge_windows
         self._percentiles = percentiles
+        # Must match the `dom_time_<100*q>` output keys
+        self._first_pulse_min_charges = (
+            first_pulse_min_charges
+            if training_data
+            else (inference_first_pulse_min_charge,)
+        )
+        # Must match the `dom_qtot_within_<w>` output keys
+        self._qtot_windows = qtot_windows
         self._saturation_exclusions = saturation_exclusions
         self._errata_exclusions = errata_exclusions
         # Base class constructor
@@ -76,6 +98,7 @@ class I3FastExtractorIceCube86(I3FastExtractor):
         padding_value: float = -1.0
         output: Dict[str, List[Any]] = {
             "dom_time": [],
+            "charge": [],
             "width": [],
             "dom_x": [],
             "dom_y": [],
@@ -99,8 +122,32 @@ class I3FastExtractorIceCube86(I3FastExtractor):
 
         output.update({f'charge_after_{w}': [] for w in self._charge_windows})
         output.update({f'time_after_{p}': [] for p in self._percentiles})
-        
-        
+        output.update(
+            {f'dom_time_{round(q * 100)}': [] for q in self._first_pulse_min_charges}
+        )
+        output.update(
+            {
+                f'charge_after_{w}_{round(q * 100)}_sat': []
+                for q in self._first_pulse_min_charges
+                for w in self._charge_windows
+            }
+        )
+        output.update(
+            {
+                f'dom_qtot_{round(q * 100)}{suffix}': []
+                for q in self._first_pulse_min_charges
+                for suffix in ("", "_no_sat")
+            }
+        )
+        output.update(
+            {
+                f'dom_qtot_within_{w}{suffix}': []
+                for w in self._qtot_windows
+                for suffix in ("", "_no_sat")
+            }
+        )
+
+
         if self._saturation_exclusions:
             output.update({f'charge_after_{w}_sat': [] for w in self._charge_windows})
             output.update({f'time_after_{p}_sat': [] for p in self._percentiles})
@@ -202,9 +249,11 @@ class I3FastExtractorIceCube86(I3FastExtractor):
             pulses = data[om_key]
 
             min_pulse_time = getattr(pulses[0], "time", padding_value)
+            min_pulse_charge = getattr(pulses[0], "charge", padding_value)
             output["width"].append(getattr(pulses[0], "width", padding_value))
 
             output['dom_time'].append(min_pulse_time)
+            output['charge'].append(min_pulse_charge)
 
             if self._training_data:
                 r = phys_services.I3Calculator.closest_approach_distance(leading, self._gcd_dict[om_key].position)
@@ -249,6 +298,34 @@ class I3FastExtractorIceCube86(I3FastExtractor):
                 np.where(is_saturated_pulse | is_errata_pulse, 0.0, charges)
             )
 
+            # dom_time_<100*q>: time of the first pulse with charge >= q PE
+            # charge_after_<w>_<100*q>_sat: charge (excluding saturated pulses)
+            # from that pulse up to w ns later
+            # dom_qtot_<100*q>(_no_sat): total charge from that pulse onward
+            for q in self._first_pulse_min_charges:
+                tag = round(q * 100)
+                above = charges >= q
+                if not above.any():
+                    output[f"dom_time_{tag}"].append(padding_value)
+                    for w in self._charge_windows:
+                        output[f"charge_after_{w}_{tag}_sat"].append(padding_value)
+                    output[f"dom_qtot_{tag}"].append(padding_value)
+                    output[f"dom_qtot_{tag}_no_sat"].append(padding_value)
+                    continue
+                i0 = int(np.argmax(above))
+                output[f"dom_time_{tag}"].append(float(times[i0]))
+                q_before = cq_no_sat[i0 - 1] if i0 > 0 else 0.0
+                last_q = np.searchsorted(
+                    times, times[i0] + np.asarray(self._charge_windows), side="right"
+                ) - 1
+                for w, i in zip(self._charge_windows, last_q):
+                    output[f"charge_after_{w}_{tag}_sat"].append(
+                        float(cq_no_sat[i] - q_before)
+                    )
+                q_before_raw = cq[i0 - 1] if i0 > 0 else 0.0
+                output[f"dom_qtot_{tag}"].append(float(cq[-1] - q_before_raw))
+                output[f"dom_qtot_{tag}_no_sat"].append(float(cq_no_sat[-1] - q_before))
+
             # charge_after_<w>: cumulative charge up to the last pulse with dt <= w
             last = np.searchsorted(dt, self._charge_windows, side="right") - 1  # dt[0] == 0
             for w, i in zip(self._charge_windows, last):
@@ -269,15 +346,22 @@ class I3FastExtractorIceCube86(I3FastExtractor):
             if self._errata_exclusions:
                 cq_variants.append(("_sat_no_errata", cq_no_sat_no_errata))
 
-            for suffix, cq_x in cq_variants:
-                t_pct = self._percentile_times(dt[:n_cap], cq_x[:n_cap], padding_value)
-                for p, t in zip(self._percentiles, t_pct):
-                    output[f"time_after_{p}{suffix}"].append(float(t))
+            if len(self._percentiles) > 0:
+                for suffix, cq_x in cq_variants:
+                    t_pct = self._percentile_times(dt[:n_cap], cq_x[:n_cap], padding_value)
+                    for p, t in zip(self._percentiles, t_pct):
+                        output[f"time_after_{p}{suffix}"].append(float(t))
 
             dom_qtot = float(cq[-1])
             output['dom_qtot'].append(dom_qtot)
             output['dom_qtot_no_sat'].append(float(cq_no_sat[-1]))
             output['dom_qtot_no_sat_no_errata'].append(float(cq_no_sat_no_errata[-1]))
+
+            # dom_qtot_within_<w>(_no_sat): charge of pulses within w ns of the first pulse
+            last_w = np.searchsorted(dt, self._qtot_windows, side="right") - 1  # dt[0] == 0
+            for w, i in zip(self._qtot_windows, last_w):
+                output[f"dom_qtot_within_{w}"].append(float(cq[i]))
+                output[f"dom_qtot_within_{w}_no_sat"].append(float(cq_no_sat[i]))
             #output["event_time"].append(event_time)
             output["string"].append(string)
             #output["pmt_number"].append(pmt_number)
